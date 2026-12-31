@@ -412,9 +412,6 @@ unsafe fn normalize(st: &mut State, mi: usize) {
             continue; // 实际已在位
         }
         if lmb_down || st.drag_preview == Some(h) {
-            if st.drag_preview == Some(h) {
-                tlog!("[dbg] normalize yield {h:#X} (drag_preview)");
-            }
             continue; // 用户正在拖该窗（MOVESIZESTART..END 区间或 LMB 按住）：让位摆位
         }
         if let Err(e) = SetWindowPos(
@@ -553,13 +550,11 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
         }
         EVENT_SYSTEM_MOVESIZESTART => {
             // 被管窗开始拖/缩 → 进预览模式（overlay 切高亮落点分区）
-            tlog!("[dbg] ev MOVESIZESTART {h:#X} managed={}", st.managed.contains_key(&h));
             if st.managed.contains_key(&h) {
                 st.drag_preview = Some(h);
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
-            tlog!("[dbg] ev MOVESIZEEND {h:#X}");
             st.drag_preview = None; // 先退预览，再判落点
             if let Some(&mi) = st.managed.get(&h) {
                 handle_drag_end(st, h, mi, dirty);
