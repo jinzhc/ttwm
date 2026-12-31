@@ -27,14 +27,12 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
-    DWMWA_EXTENDED_FRAME_BOUNDS,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HBRUSH, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, EnumDisplayMonitors, FillRect,
+    GetMonitorInfoW, HBRUSH, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MonitorFromPoint, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -209,8 +207,7 @@ unsafe fn window_center(h: H) -> POINT {
 
 /// 逐窗不可见边框内缩 (l, t, r, b) = 窗口矩形 - DWM 扩展帧边界。
 /// 失败或异常时返回全零（退化为不校准）。
-unsafe fn frame_insets(h: H) -> (i32, i32, i32, i32) {
-    let win = window_rect(h);
+unsafe fn ext_bounds(h: H) -> Option<RECT> {
     let mut ext = RECT {
         left: 0,
         top: 0,
@@ -224,15 +221,24 @@ unsafe fn frame_insets(h: H) -> (i32, i32, i32, i32) {
         std::mem::size_of::<RECT>() as u32,
     )
     .is_ok();
-    if !ok || ext.right <= ext.left || ext.bottom <= ext.top {
-        return (0, 0, 0, 0);
+    if ok && ext.right > ext.left && ext.bottom > ext.top {
+        Some(ext)
+    } else {
+        None
     }
-    (
-        ext.left - win.left,
-        ext.top - win.top,
-        win.right - ext.right,
-        win.bottom - ext.bottom,
-    )
+}
+
+unsafe fn frame_insets(h: H) -> (i32, i32, i32, i32) {
+    let win = window_rect(h);
+    match ext_bounds(h) {
+        None => (0, 0, 0, 0),
+        Some(e) => (
+            e.left - win.left,
+            e.top - win.top,
+            win.right - e.right,
+            win.bottom - e.bottom,
+        ),
+    }
 }
 
 unsafe fn win_title(h: H) -> String {
@@ -456,24 +462,12 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             }
         }
         EVENT_SYSTEM_FOREGROUND => {
-            let prev = st.last_focus;
             let managed_now = st.managed.contains_key(&h);
             st.focus_managed = managed_now;
             if managed_now {
                 st.last_focus = Some(h);
-                if let Err(e) = set_border(h, BORDER_GREEN) {
-                    eprintln!("[twm] set_border green {h:#X} failed: {e}");
-                }
             }
-            if let Some(p) = prev {
-                if p != h && st.managed.contains_key(&p) {
-                    let _ = set_border(p, DWMWA_COLOR_DEFAULT);
-                }
-            }
-            println!(
-                "[twm] fg {h:#X} managed={managed_now} prev={}",
-                prev.map(|p| format!("{p:#X}")).unwrap_or_else(|| "-".into())
-            );
+            println!("[twm] fg {h:#X} managed={managed_now}");
         }
         _ => {}
     }
@@ -496,16 +490,15 @@ fn drain() {
     for mi in dirty {
         unsafe { normalize(st, mi) };
     }
-    // 绿框自愈：WT/DWM 可能在 resize 后擦除边框色；焦点未变则无 FOREGROUND
-    // 事件可依赖，每次 drain 末尾对焦点被管窗补一次绿框（幂等，代价一次 DWM 调用）
+    // 焦点绿框：overlay 统一在 drain 末尾更新（免疫 WT 擦除）；1s 定时器兜底漂移
     if st.focus_managed {
         if let Some(p) = st.last_focus {
             if st.managed.contains_key(&p) {
-                if let Err(e) = unsafe { set_border(p, BORDER_GREEN) } {
-                    eprintln!("[twm] self-heal border {p:#X} failed: {e}");
-                }
+                unsafe { show_focus_overlay(p) };
             }
         }
+    } else {
+        unsafe { hide_overlay() };
     }
 }
 
@@ -543,16 +536,97 @@ unsafe fn build_monitors(st: &mut State) {
 
 // ---------------------------------------------------------------- 焦点移动
 
-/// DWM 边框色（Win11）。聚焦窗绿框；DWMWA_COLOR_DEFAULT 还原。
-const BORDER_GREEN: u32 = 0x0076E600; // #00e676 -> COLORREF(0x00BBGGRR)
+// ---------------------------------------------------------------- 焦点绿框 overlay
+//
+// 弃用 DWMWA_BORDER_COLOR 的原因（2026-12-31 实测）：① WT 在激活/重渲染时擦除
+// 边框色，且焦点未变时无事件可依赖 → 绿框"消失又再现"；② 边框画在可见帧边缘，
+// 屏幕边缘侧会被显示器切掉。自绘 overlay 是我们自己的窗口：擦不掉、坐标自控。
+// 形态：分层透明窗口 + LWA_COLORKEY 抠底，WM_PAINT 画 2px 绿环贴焦点窗可见帧。
+// 同一基础设施下一轮复用做拖动目标预览。
 
-unsafe fn set_border(h: H, color: u32) -> Result<(), windows::core::Error> {
-    DwmSetWindowAttribute(
-        hw(h),
-        DWMWA_BORDER_COLOR,
-        &color as *const u32 as *const std::ffi::c_void,
-        std::mem::size_of::<u32>() as u32,
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe fn create_overlay() -> Option<HWND> {
+    let class_name: Vec<u16> = "twm_overlay\0".encode_utf16().collect();
+    let hinst = HINSTANCE(GetModuleHandleW(PCWSTR::null()).ok()?.0);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinst,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    RegisterClassExW(&wc);
+    let hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR::null(),
+        WS_POPUP,
+        0,
+        0,
+        0,
+        0,
+        None, // hwndparent
+        None, // hmenu
+        Some(hinst),
+        None, // lpparam
     )
+    .ok()?;
+    // 纯黑 = 全透明（colorkey 抠底）
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x000000), 0, LWA_COLORKEY);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Some(hwnd)
+}
+
+unsafe fn paint_overlay(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let _ = GetClientRect(hwnd, &mut rc);
+    let green = CreateSolidBrush(COLORREF(0x0076E600)); // #00e676
+    let black = CreateSolidBrush(COLORREF(0x000000));
+    let _ = FillRect(hdc, &rc, green);
+    let inner = RECT {
+        left: rc.left + 2,
+        top: rc.top + 2,
+        right: rc.right.saturating_sub(2),
+        bottom: rc.bottom.saturating_sub(2),
+    };
+    let _ = FillRect(hdc, &inner, black);
+    let _ = DeleteObject(green.into());
+    let _ = DeleteObject(black.into());
+    let _ = EndPaint(hwnd, &ps);
+}
+
+/// 把 overlay 贴到 h 的可见帧（DWM 扩展帧边界）上
+unsafe fn show_focus_overlay(h: H) {
+    let ov = OVERLAY_HWND.load(Ordering::Acquire);
+    if ov == 0 {
+        return;
+    }
+    if let Some(e) = ext_bounds(h) {
+        let _ = SetWindowPos(
+            hw(ov),
+            None,
+            e.left,
+            e.top,
+            e.right - e.left,
+            e.bottom - e.top,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+unsafe fn hide_overlay() {
+    let ov = OVERLAY_HWND.load(Ordering::Acquire);
+    if ov != 0 {
+        let _ = ShowWindow(hw(ov), SW_HIDE);
+    }
 }
 
 unsafe fn set_foreground(target: H) {
@@ -676,6 +750,23 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
     match msg {
         WM_APP_TICK => {
             drain();
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 as i32 == 1 => {
+            // overlay 位置兜底刷新（防漂移）
+            with_state(|st| {
+                if st.focus_managed {
+                    if let Some(p) = st.last_focus {
+                        if st.managed.contains_key(&p) {
+                            unsafe { show_focus_overlay(p) };
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_PAINT if hwnd.0 as isize == OVERLAY_HWND.load(Ordering::Acquire) => {
+            unsafe { paint_overlay(hwnd) };
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -815,14 +906,16 @@ fn main() {
         for mi in dirty {
             normalize(st, mi);
         }
-        // v1.1：当前前台的被管窗口立即上绿框
+        // v1.1：overlay 绿框（创建 + 1s 兜底定时器）
+        if let Some(ov) = create_overlay() {
+            OVERLAY_HWND.store(ov.0 as isize, Ordering::Release);
+            let _ = SetTimer(Some(ov), 1, 1000, None);
+        }
+        // 当前前台的被管窗口立即上绿框
         let fg_h = GetForegroundWindow().0 as isize;
         if st.managed.contains_key(&fg_h) {
             st.last_focus = Some(fg_h);
             st.focus_managed = true;
-            if let Err(e) = set_border(fg_h, BORDER_GREEN) {
-                eprintln!("[twm] init set_border failed: {e}");
-            }
         }
         println!(
             "[twm] init: {} monitor(s), {} managed window(s)",
