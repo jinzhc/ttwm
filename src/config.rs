@@ -22,19 +22,28 @@ pub struct WindowEntry {
 }
 
 impl WindowEntry {
-    /// 条目内任一命中即匹配（大小写不敏感）
+    /// 匹配语义（v1.6.2 精度修复）：class 与 process **同时存在取交集（AND）**；
+    /// 只其一则单键匹配；两者皆空不匹配任何窗。教训（2026-12-31 帕累托违规）：
+    /// OR 语义会把白名单进程的辅助顶层窗（WT 的 DesktopWindowXamlSource XAML
+    /// island、空标题窗）也收编进布局——薄条/黑带占槽挤走真窗。AND 保精度：
+    /// 类名精确键（CASCADIA_HOSTING_WINDOW_CLASS 等）只命中主窗。
     pub fn matches(&self, class: Option<&str>, process: Option<&str>) -> bool {
-        if let (Some(c), Some(want)) = (class, self.class.as_deref()) {
-            if c.eq_ignore_ascii_case(want) {
-                return true;
-            }
+        if self.class.is_none() && self.process.is_empty() {
+            return false; // 双空条目不匹配任何窗（防空配置收编一切）
         }
-        if let Some(p) = process {
-            if self.process.iter().any(|w| w.eq_ignore_ascii_case(p)) {
-                return true;
+        let class_ok = match self.class.as_deref() {
+            Some(w) => class.map_or(false, |c| c.eq_ignore_ascii_case(w)),
+            None => true,
+        };
+        let proc_ok = if self.process.is_empty() {
+            true
+        } else {
+            match process {
+                Some(p) => self.process.iter().any(|w| w.eq_ignore_ascii_case(p)),
+                None => false,
             }
-        }
-        false
+        };
+        class_ok && proc_ok
     }
 }
 
@@ -94,57 +103,70 @@ pub fn default_toml() -> String {
     r#"# twm 配置 — 白名单 + Win+/ 启动目标
 # 格式：TOML。改完重启 twm 生效。
 #
-# 匹配规则：条目内 class / process 任一命中即匹配；条目间取并集。
+# 匹配规则：条目内 class 与 process **同时存在取交集（AND）**；只其一则单键
+# 匹配；两者皆空不匹配任何窗。AND 保精度：白名单进程的辅助顶层窗（WT 的
+# DesktopWindowXamlSource XAML island、空标题窗）类名不同 → 不会被收编。
 # process = 进程映像 basename（大小写不敏感、与安装路径无关——装哪都命中）。
-# class   = 窗口类名（补充键。Electron 应用全共享 Chrome_WidgetWin_1、
-#           ELYTerminal 撞 Zed 编辑器的 Zed::Window——优先用 process）。
+# class   = 窗口类名（精确键）。Electron 应用全共享 Chrome_WidgetWin_1、
+#           ELYTerminal 撞 Zed 编辑器的 Zed::Window——class 必须配合 process
+#           同条目 AND 使用才精确。
 
 new_terminal = "wt.exe"  # Win+/ 启动的目标
 
 # —— 默认白名单 ——
 [[window]]
 name = "Windows Terminal"
+class = "CASCADIA_HOSTING_WINDOW_CLASS"
 process = "WindowsTerminal.exe"
 
 [[window]]
-name = "ELYTerminal"  # class Zed::Window 撞 Zed 编辑器 → 只按 process
-process = "elyterminal.exe"
+name = "ELYTerminal"
+class = "Zed::Window"
+process = "elyterminal.exe"  # class 撞 Zed 编辑器 → 必须 AND process 才精确
 
 [[window]]
-name = "Warp"
+name = "Warp"  # 类名未知 → 只按 process（probe 拿到类名后可补 class 更精确）
 process = "warp.exe"
 
 [[window]]
 name = "Alacritty"  # GitHub stars 66.8k
+class = "Alacritty"
 process = "alacritty.exe"
 
 [[window]]
-name = "Hyper"  # GitHub stars 44.7k（Electron：类名撞 Chrome → 用 process）
+name = "Hyper"  # GitHub stars 44.7k（Electron：类名撞 Chrome → AND process）
+class = "Chrome_WidgetWin_1"
 process = "Hyper.exe"
 
 [[window]]
 name = "Kitty"  # GitHub stars 36.3k
+class = "kitty"
 process = "kitty.exe"
 
 [[window]]
 name = "Command Prompt"
+class = "ConsoleWindowClass"
 process = "cmd.exe"
 
 [[window]]
 name = "Windows PowerShell"
+class = "ConsoleWindowClass"
 process = "powershell.exe"
 
 [[window]]
 name = "PowerShell 7"
+class = "ConsoleWindowClass"
 process = "pwsh.exe"
 
 # —— 可选示例（取消注释即生效）——
 # [[window]]
 # name = "WezTerm"  # GitHub stars 30.2k（第六名）
+# class = "wezterm"
 # process = ["wezterm-gui.exe", "wezterm.exe"]
 #
 # [[window]]
 # name = "mintty"
+# class = "mintty"
 # process = "mintty.exe"
 "#
     .to_string()
@@ -175,8 +197,11 @@ mod tests {
     #[test]
     fn process_match_is_case_insensitive_and_path_free() {
         let c = parse(&default_toml()).unwrap();
+        // Warp 条目无 class → 单 process 键匹配（大小写不敏感、路径无关）
         assert!(c.matches(None, Some("WARP.EXE")));
-        assert!(c.matches(None, Some("elyterminal.exe")));
+        // ELY 条目 class+process 双键 → 两键都传才匹配（AND 语义）
+        assert!(c.matches(Some("Zed::Window"), Some("elyterminal.exe")));
+        assert!(!c.matches(None, Some("elyterminal.exe"))); // 只传 process 不传 class → 不交
         assert!(!c.matches(None, Some("notepad.exe")));
     }
 
@@ -207,6 +232,34 @@ process = ["a.exe", "b.exe"]
     fn missing_new_terminal_defaults() {
         let c = parse("[[window]]\nname=\"x\"\nprocess=\"x.exe\"\n").unwrap();
         assert_eq!(c.new_terminal, "wt.exe");
+    }
+
+    #[test]
+    fn class_and_process_both_present_means_intersection() {
+        // v1.6.2 精度修复核心用例：WT 进程的辅助顶层窗（XAML island）
+        // process 命中但 class 不命中 → AND 语义下不得匹配（否则占槽挤走真窗）
+        let c = parse(&default_toml()).unwrap();
+        assert!(!c.matches(
+            Some("DesktopWindowXamlSource"),
+            Some("WindowsTerminal.exe")
+        ));
+        assert!(!c.matches(Some(""), Some("WindowsTerminal.exe")));
+        // 真 WT 主窗两键都命中 → 匹配
+        assert!(c.matches(
+            Some("CASCADIA_HOSTING_WINDOW_CLASS"),
+            Some("WindowsTerminal.exe")
+        ));
+        // cmd 控制台窗两键都命中 → 匹配
+        assert!(c.matches(Some("ConsoleWindowClass"), Some("cmd.exe")));
+        // 别的进程的 ConsoleWindowClass 不命中（process 不交）
+        assert!(!c.matches(Some("ConsoleWindowClass"), Some("python.exe")));
+    }
+
+    #[test]
+    fn empty_entry_matches_nothing() {
+        let c = parse("[[window]]\nname = \"x\"\n").unwrap();
+        assert!(!c.matches(Some("Anything"), Some("anything.exe")));
+        assert!(!c.matches(None, None));
     }
 
     #[test]
