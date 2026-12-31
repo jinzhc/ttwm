@@ -42,7 +42,11 @@ else {
     } else {
         $L += "- B2: **FAIL** hooks=$hooks ll=$ll hotkeys=$hks tray=$tray"
     }
-    if ($log | Select-String 'overlay show mode=0' | Select-Object -First 1) { $L += "- B3 环初始化: PASS" } else { $L += "- B3: **FAIL**" }
+    if ($log | Select-String 'overlay created' | Select-Object -First 1) {
+        $L += "- B3 环机制初始化: PASS（overlay created；环可见性=E1/E4，前置焦点在被管窗）"
+    } else {
+        $L += "- B3: **FAIL** 无 overlay created 行"
+    }
 
     # ---- C1 精度守卫 ----
     $mg = $log | Select-String 'manage 0x' | ForEach-Object { $_.Line }

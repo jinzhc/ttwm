@@ -59,39 +59,150 @@ impl Config {
     }
 }
 
-/// 解析配置文本；报错带原因（启动时记日志）
+/// 解析配置文本（零依赖 mini TOML-subset 解析器，v1.6.3 替换 toml crate
+/// 省 ~350KB——配置子集窄：注释 / key = "string" / [[window]] 表块 /
+/// 字符串或字符串数组；其余语法明确报错引导）。报错带行号。
 pub fn parse(text: &str) -> Result<Config, String> {
-    let v: toml::Value = text.parse().map_err(|e| format!("toml 解析失败: {e}"))?;
-    let table = v.as_table().ok_or("配置根必须是 table")?;
-    let new_terminal = table
-        .get("new_terminal")
-        .and_then(|t| t.as_str())
-        .unwrap_or("wt.exe")
-        .to_string();
-    let mut windows = Vec::new();
-    if let Some(arr) = table.get("window").and_then(|t| t.as_array()) {
-        for (i, item) in arr.iter().enumerate() {
-            let t = item
-                .as_table()
-                .ok_or_else(|| format!("window[{i}] 必须是 table"))?;
-            let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let class = t
-                .get("class")
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string());
-            let process = match t.get("process") {
-                Some(toml::Value::String(s)) => vec![s.clone()],
-                Some(toml::Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .map(|s| s.to_string())
-                    .collect(),
-                _ => vec![],
-            };
-            windows.push(WindowEntry { name, class, process });
+    let mut cfg = Config {
+        new_terminal: "wt.exe".to_string(),
+        windows: Vec::new(),
+    };
+    let mut cur: Option<WindowEntry> = None;
+    for (i, raw) in text.lines().enumerate() {
+        let ln = i + 1;
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[[window]]") {
+            if let Some(e) = cur.take() {
+                cfg.windows.push(e);
+            }
+            cur = Some(WindowEntry {
+                name: String::new(),
+                class: None,
+                process: Vec::new(),
+            });
+            continue;
+        }
+        if line.starts_with('[') {
+            return Err(format!("行 {ln}: 不支持的表语法 {line:?}（只支持 [[window]]）"));
+        }
+        let (key, val) = split_kv(line).ok_or_else(|| format!("行 {ln}: 期望 key = value，得 {line:?}"))?;
+        match key {
+            "new_terminal" => cfg.new_terminal = parse_string(val, ln)?,
+            _ => {
+                let e = cur
+                    .as_mut()
+                    .ok_or_else(|| format!("行 {ln}: {key:?} 出现在 [[window]] 块之外"))?;
+                match key {
+                    "name" => e.name = parse_string(val, ln)?,
+                    "class" => e.class = Some(parse_string(val, ln)?),
+                    "process" => e.process = parse_string_or_array(val, ln)?,
+                    other => return Err(format!("行 {ln}: 未知键 {other:?}")),
+                }
+            }
         }
     }
-    Ok(Config { new_terminal, windows })
+    if let Some(e) = cur {
+        cfg.windows.push(e);
+    }
+    Ok(cfg)
+}
+
+/// 去掉行内注释（# 在引号外才生效）
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if c == '#' {
+                    return &line[..i];
+                }
+            }
+        }
+    }
+    line
+}
+
+/// 第一个引号外的 '=' 分割 key/value
+fn split_kv(line: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if c == '=' {
+                    return Some((line[..i].trim(), line[i + 1..].trim()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 基本串/字面串解析（支持 \" 转义；不支持多行串——明确报错）
+fn parse_string(v: &str, ln: usize) -> Result<String, String> {
+    let b: Vec<char> = v.chars().collect();
+    if b.is_empty() {
+        return Err(format!("行 {ln}: 空值"));
+    }
+    if b[0] == '"' {
+        let mut out = String::new();
+        let mut i = 1;
+        while i < b.len() {
+            match b[i] {
+                '\\' if i + 1 < b.len() => {
+                    out.push(b[i + 1]);
+                    i += 2;
+                }
+                '"' => return Ok(out),
+                c => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        Err(format!("行 {ln}: 字符串未闭合"))
+    } else if b[0] == '\'' {
+        if let Some(pos) = b[1..].iter().position(|&c| c == '\'') {
+            Ok(b[1..pos + 1].iter().collect())
+        } else {
+            Err(format!("行 {ln}: 字面串未闭合"))
+        }
+    } else {
+        Err(format!("行 {ln}: 值必须是引号串，得 {v:?}"))
+    }
+}
+
+/// 字符串或字符串数组（["a", "b"]）
+fn parse_string_or_array(v: &str, ln: usize) -> Result<Vec<String>, String> {
+    let t = v.trim();
+    if let Some(rest) = t.strip_prefix('[') {
+        let inner = rest.strip_suffix(']').ok_or_else(|| format!("行 {ln}: 数组未闭合"))?;
+        if inner.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        inner
+            .split(',')
+            .map(|x| parse_string(x.trim(), ln))
+            .collect()
+    } else {
+        Ok(vec![parse_string(t, ln)?])
+    }
 }
 
 /// 默认配置模板（首次运行播种到 ~/.twm/config.toml）
@@ -260,6 +371,27 @@ process = ["a.exe", "b.exe"]
         let c = parse("[[window]]\nname = \"x\"\n").unwrap();
         assert!(!c.matches(Some("Anything"), Some("anything.exe")));
         assert!(!c.matches(None, None));
+    }
+
+    #[test]
+    fn mini_parser_edge_cases() {
+        // 行内注释（引号外 # 生效）
+        let c = parse("new_terminal = \"wt.exe\"  # 注释\n").unwrap();
+        assert_eq!(c.new_terminal, "wt.exe");
+        // 单引号字面串
+        let c = parse("[[window]]\nname = 'x'\nprocess = 'w.exe'\n").unwrap();
+        assert_eq!(c.windows[0].process, vec!["w.exe".to_string()]);
+        // 转义引号
+        let c = parse("[[window]]\nname = \"a\\\"b\"\nprocess = \"w.exe\"\n").unwrap();
+        assert_eq!(c.windows[0].name, "a\"b");
+        // 未知键报错
+        assert!(parse("[[window]]\nfoo = \"x\"\n").is_err());
+        // 块外键报错
+        assert!(parse("foo = \"x\"\n").is_err());
+        // 不支持的表语法报错（引导）
+        assert!(parse("[table]\n").is_err());
+        // 未闭合串报错
+        assert!(parse("[[window]]\nname = \"x\n").is_err());
     }
 
     #[test]
