@@ -59,9 +59,10 @@ TWM 把它们整齐排布，一眼可监可控。**终端即 agent 本身**：�
    中心落主屏，永远开主屏，被用户实测打回）。
    注：`Win+2` 被系统任务栏占用，RegisterHotKey 报 1409，勿用。
 2. **焦点切换**：鼠标点击窗口 + `Alt+方向键`。**HJKL 已抛弃**。
-   - **Alt+按住窗口任意位置拖动 = 移窗**（PowerToys "Move" 兼容，v1.4）：
-     LL 钩子自接管拖拽循环（吞事件、自摆位、松手注入 MOVESIZEEND 复用
-     落点管线）；被管窗才接管，非被管窗/桌面原样放行。
+   - **Alt+drag / PowerToys 拖拽兼容：明确不支持（v1.5 用户决定）**。技术
+     结论：钩子链抢不过 PowerToys（其键盘钩子吞 Alt 事件，实测左键按下时
+     GetAsyncKeyState(Alt)=false）；用户决定即使 PowerToys 后续移除，twm 也
+     不做该手势；只支持标题栏拖动。v1.4 的 Alt+drag 与外部拖拽兼容代码已删除。
    - 已知坑（自研必须解决）：Alt+方向若泄漏到终端，终端/shell 会把它解释为
      ESC 前缀序列，在光标处先顶出一个转义字符（`^[` 类乱码）。
      保证完全吞掉 keydown+keyup：优先 RegisterHotKey（事件由 OS 消费，应用
@@ -153,6 +154,8 @@ n=6: 3×2        n=7: 3+3+1         n=9: 3×3
 - 不做纯手动吸附（FancyZones 路线）。
 - 不做 scroll-first 范式。
 - 不接管非白名单应用。
+- **不做 Alt+drag（含 PowerToys 拖拽兼容）**——v1.5 用户决定：钩子链抢不过
+  PowerToys；即使 PowerToys 移除也不做该手势；只支持标题栏拖动。
 
 ## 自研技术方向（2026-12-31 定）
 

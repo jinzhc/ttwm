@@ -2,7 +2,7 @@
 //! 规格：AGENTS.md v2.1；布局语义全在 `twm::layout`（纯函数，17 单测钉死）。
 //!
 //! 架构：
-//!   SetWinEventHook(SHOW/DESTROY/LOCATIONCHANGE/MOVESIZEEND/FOREGROUND)
+//!   SetWinEventHook(SHOW/DESTROY/LOCATIONCHANGE/MOVESIZESTART/END/FOREGROUND)
 //!     → 事件队列（全局 Mutex）+ PostMessage 唤醒消息窗
 //!     → WM_APP_TICK 时 drain：更新状态（排名序/被管集）→ normalize 脏屏
 //!   normalize：排名 → slots → to_pixels → 幂等跳过未变 → 异步 SetWindowPos
@@ -17,11 +17,16 @@
 //!   - 最小化/最大化 = 槽位保留（跳过摆位，还原自动回槽）；创建即最大化 = 自动还原入局
 //!   - 跨屏拖动 = 用户主动离场（移出布局，落点浮动）
 //!   - 单实例 = TCP 端口守卫（静默退出第二个实例）
-//!   未做：真全屏（非最大化）特判、托盘图标
+//!   未做：真全屏（非最大化）特判
 //!
 //! v1.3 (2026-12-31)：无控制台后台运行（windows subsystem）+ 通知区常驻托盘
 //! （右键菜单：打开日志/退出）+ 日志落盘（%LOCALAPPDATA%\twm\twm.log）+
 //! 拖动目标预览（拖动中 overlay 半透明高亮落点分区）。
+//!
+//! v1.5 (2026-12-31，用户决定)：**不支持 Alt+drag / PowerToys 拖拽兼容**。
+//!   技术结论：钩子链抢不过 PowerToys（其键盘钩子吞 Alt，实测到左键按下时
+//!   GetAsyncKeyState(Alt)=false）；用户决定即使 PowerToys 后续移除也不做
+//!   该手势；只支持标题栏拖动。v1.4 的 Alt+drag / 外部拖拽兼容代码已删除。
 
 #![windows_subsystem = "windows"]
 
@@ -104,7 +109,6 @@ fn hw(h: H) -> HWND {
 /// v1 白名单：Windows Terminal 窗口类（wt.exe 只是启动器）。配置化是下一版。
 const WT_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 const VK_LBUTTON_RAW: i32 = 0x01;
-const VK_MENU_RAW: i32 = 0x12; // Alt（PowerToys 式 Alt+drag 用）
 
 const WM_APP_TICK: u32 = 0x8001; // WM_APP + 1
 const WM_TRAY: u32 = 0x8003; // 托盘回调（uCallbackMessage）
@@ -204,7 +208,7 @@ unsafe extern "system" fn win_event_cb_inner(
     enqueue_event(event, h);
 }
 
-/// 入队 + 唤醒消息泵（WinEvent 回调与 Alt+drag 钩子共用）
+/// 入队 + 唤醒消息泵
 unsafe fn enqueue_event(ev: u32, h: H) {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((ev, h));
     if !PENDING.swap(true, Ordering::AcqRel) {
@@ -533,9 +537,8 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
                 dirty.push(mi);
             }
             // LMB 按住 = 用户正在拖：实时记录落点矩形（handle_drag_end 信任
-            // 该记录而非活矩形，消除"MOVESIZEEND 前已被吸回原槽"的竞态）。
-            // 用自跟踪 LMB 状态而非 GetAsyncKeyState（PowerToys 下不可靠）。
-            if LMB_DOWN.load(Ordering::Acquire) {
+            // 该记录而非活矩形，消除"MOVESIZEEND 前已被吸回原槽"的竞态）
+            if (GetAsyncKeyState(VK_LBUTTON_RAW) as u16 & 0x8000) != 0 {
                 let r = window_rect(h);
                 st.drag_rect = Some((
                     h,
@@ -546,13 +549,6 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
                         r.bottom - r.top,
                     ),
                 ));
-                // 外部拖拽兼容：PowerToys Move / 其他工具移窗不走 WinEvent
-                // MOVESIZE，只有 LOCATIONCHANGE 流——LMB 按住 + 被管窗移动
-                // = 有人（或某工具）在拖它 → 进预览模式 + normalize 让位
-                if st.drag_preview != Some(h) {
-                    tlog!("[dbg] external drag start {h:#X}");
-                    st.drag_preview = Some(h);
-                }
             }
         }
         EVENT_SYSTEM_MOVESIZESTART => {
@@ -986,180 +982,6 @@ unsafe fn move_focus(st: &mut State, dir: (i32, i32)) {
     }
 }
 
-// ---------------------------------------------------------------- Alt+drag（PowerToys 兼容）
-//
-// PowerToys "Move" 习惯：Alt + 按住窗口任意位置拖动。WH_MOUSE_LL 自接管：
-// Alt+LBUTTONDOWN 落在被管窗 → 吞掉事件（WT 收不到点击：无文本选择、
-// 无标题栏拖拽争抢），按光标 delta 自摆窗口；松手把 MOVESIZEEND 注入
-// 自家事件队列——预览/让位摆位/落点判定/重排全部复用现有管线，
-// 零第二套实现。钩子回调只锁短Mutex+异步 SetWindowPos，不做重活。
-
-static ALTDRAG: Mutex<Option<(H, i32, i32, i32, i32)>> = Mutex::new(None);
-// (hwnd, 按下时光标 x/y, 按下时窗口 x/y)；移动用绝对式
-// newpos = win0 + (cur - grab)，逐事件自校正。增量累加会被首事件坐标
-// 空间误差放大成总偏移（2026-12-31 实测首步 -2396 vs 真实 -153，窗飞邻屏）
-
-// Alt 键自跟踪状态：不信任 GetAsyncKeyState（PowerToys 开着 Move 时用户
-// 真机 Alt+drag 实测到左键按下时 GetAsyncKeyState(Alt)=false，而注入的
-// Alt 为 true——异步键状态链在 PowerToys 键盘钩子介入下不可靠）。
-// 自有 WH_KEYBOARD_LL 钩子晚于 PowerToys 安装 → 链上先被调用 → 即使
-// PowerToys 之后吞掉 Alt 事件，我们也已记录到原始按下/抬起。
-static ALT_DOWN: AtomicBool = AtomicBool::new(false);
-
-// 左键状态自跟踪（鼠标 LL 事件可达，不信任 GetAsyncKeyState——PowerToys
-// 环境下异步键状态链不可靠，实测 Alt/LBUTTON 读 false）。用途：识别"外部
-// 拖拽进行中"（PowerToys Move / 原生标题栏拖：它们不走 WinEvent MOVESIZE，
-// 只有 LOCATIONCHANGE 流）→ 预览 + 让位摆位；左键抬起 → 落点管线。
-static LMB_DOWN: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "system" fn kb_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code != 0 {
-        return CallNextHookEx(None, code, wp, lp);
-    }
-    let msg = (wp.0 as u32) & 0xFFFF;
-    let kbd = *(lp.0 as *mut KBDLLHOOKSTRUCT);
-    if kbd.vkCode == VK_MENU_RAW as u32 {
-        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let prev = ALT_DOWN.swap(down, Ordering::AcqRel);
-        if prev != down {
-            tlog!("[dbg] alt key {down}");
-        }
-        match msg {
-            WM_KEYDOWN | WM_SYSKEYDOWN => ALT_DOWN.store(true, Ordering::Release),
-            WM_KEYUP | WM_SYSKEYUP => ALT_DOWN.store(false, Ordering::Release),
-            _ => {}
-        }
-        // Alt 键事件放行（不吞：其他应用/系统仍需看到 Alt）
-        return CallNextHookEx(None, code, wp, lp);
-    }
-    CallNextHookEx(None, code, wp, lp)
-}
-
-unsafe fn install_kb_hook() {
-    let Ok(hm) = GetModuleHandleW(PCWSTR::null()) else { return };
-    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_ll_cb), Some(HINSTANCE(hm.0)), 0) {
-        Ok(_) => tlog!("[twm] keyboard ll hook installed (Alt tracking)"),
-        Err(e) => tlog!("[twm] keyboard ll hook FAILED: {e}"),
-    }
-}
-
-unsafe fn top_level_under(x: i32, y: i32) -> H {
-    let w = WindowFromPoint(POINT { x, y });
-    if w.0.is_null() {
-        return 0;
-    }
-    GetAncestor(w, GA_ROOT).0 as isize
-}
-
-unsafe fn is_managed_h(h: H) -> bool {
-    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    st.as_ref().map_or(false, |s| s.managed.contains_key(&h))
-}
-
-unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // nCode = HC_ACTION(0) 才是真实事件；负码/其他码放行
-    if code != 0 {
-        return CallNextHookEx(None, code, wp, lp);
-    }
-    let msg = (wp.0 as u32) & 0xFFFF;
-    let mut g = ALTDRAG.lock().unwrap_or_else(|e| e.into_inner());
-    match msg {
-        WM_LBUTTONDOWN => {
-            LMB_DOWN.store(true, Ordering::Release);
-            let mut cur = POINT { x: 0, y: 0 };
-            let _ = GetCursorPos(&mut cur);
-            let alt = ALT_DOWN.load(Ordering::Acquire);
-            let h = top_level_under(cur.x, cur.y);
-            let managed = h != 0 && is_managed_h(h);
-            // 决定性诊断：每个到达本钩子的左键按下都记一行——若用户
-            // Alt+drag 时此行不出现 = 事件被更前置的钩子（PowerToys Move?）
-            // 截走，twm 侧任何改动都无效
-            tlog!(
-                "[dbg] ll down cur=({},{}) alt={alt} h={h:#X} managed={managed}",
-                cur.x,
-                cur.y
-            );
-            if alt && managed {
-                let mut r = RECT {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                let _ = GetWindowRect(hw(h), &mut r);
-                *g = Some((h, cur.x, cur.y, r.left, r.top));
-                tlog!(
-                    "[dbg] altdrag down {h:#X} win=({},{}) cur=({},{})",
-                    r.left,
-                    r.top,
-                    cur.x,
-                    cur.y
-                );
-                enqueue_event(EVENT_SYSTEM_MOVESIZESTART, h); // 进预览模式
-                return LRESULT(1); // 吞掉：这次点击不给 WT
-            }
-        }
-        WM_MOUSEMOVE => {
-            if let Some((h, gx0, gy0, wx0, wy0)) = g.as_mut() {
-                // 绝对定位（不增量累加）：newpos = 起点 + (当前光标 - 按下光标)。
-                // 增量累加会被首事件坐标空间误差放大成总偏移（实测首步 -2396 vs
-                // 真实 -153，窗飞邻屏）；绝对式逐事件自校正，丢帧/合并免疫。
-                let mut cur = POINT { x: 0, y: 0 };
-                let _ = GetCursorPos(&mut cur);
-                let nx = *wx0 + (cur.x - *gx0);
-                let ny = *wy0 + (cur.y - *gy0);
-                tlog!("[dbg] altdrag move {h:#X} cur=({},{}) -> ({},{})", cur.x, cur.y, nx, ny);
-                let _ = SetWindowPos(
-                    hw(*h),
-                    None,
-                    nx,
-                    ny,
-                    0,
-                    0,
-                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
-                );
-                // 移动事件不吞：LL 钩子 return 1 会连系统光标移动一起抑制
-                // （2026-12-31 实测：吞 move → GetCursorPos 全程不变 → 光标冻住、
-                // 窗口不跟手）。down/up 才吞（防 WT 点击/选择争抢）
-                return CallNextHookEx(None, code, wp, lp);
-            }
-        }
-        WM_LBUTTONUP => {
-            LMB_DOWN.store(false, Ordering::Release);
-            if let Some((h, _, _, _, _)) = g.take() {
-                tlog!("[dbg] altdrag up {h:#X}");
-                enqueue_event(EVENT_SYSTEM_MOVESIZEEND, h); // 落点判定走现有管线
-                return LRESULT(1);
-            }
-            // 外部拖拽（PowerToys/原生）的放手：drag_preview 有目标 → 注入
-            // MOVESIZEEND 走落点管线（重排+吸附）。重复注入无害：第二次
-            // 最近分区=当前排名，no-op。
-            let dp = {
-                let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                st.as_ref().and_then(|s| s.drag_preview)
-            };
-            if let Some(p) = dp {
-                tlog!("[dbg] external drag up {p:#X} -> drop");
-                enqueue_event(EVENT_SYSTEM_MOVESIZEEND, p);
-            }
-        }
-        _ => {}
-    }
-    CallNextHookEx(None, code, wp, lp)
-}
-
-unsafe fn install_mouse_hook() {
-    let Ok(hm) = GetModuleHandleW(PCWSTR::null()) else {
-        tlog!("[twm] mouse ll hook FAILED: no module handle");
-        return;
-    };
-    match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_cb), Some(HINSTANCE(hm.0)), 0) {
-        Ok(_hh) => {
-            tlog!("[twm] mouse ll hook installed (Alt+drag)");
-        }
-        Err(e) => tlog!("[twm] mouse ll hook FAILED: {e}"),
-    }
-}
 
 // ---------------------------------------------------------------- 热键 / 新终端
 
@@ -1380,8 +1202,6 @@ fn main() {
 
     unsafe {
         install_hooks();
-        install_mouse_hook();
-        install_kb_hook();
         install_hotkeys(mhwnd);
 
         // 状态初始化：屏幕列表 + 初始扫描（按空间序登记既有窗口）
