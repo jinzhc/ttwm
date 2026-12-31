@@ -61,25 +61,25 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
 
 ## 如何将自定义 app 纳入平铺 scope
 
-1. **拿准确名字**（开着目标 app 跑）：
-   ```powershell
-   pwsh -File tools\probe-windows.ps1   # dump 全部顶层窗的 class + 进程名 + 矩形
-   ```
-   找到目标窗那行，记下 `process=`（进程映像 basename）与 `class=`（窗口类名）。
-   任务管理器"详细信息"页也能看进程名；类名以 probe 输出为准。
-2. **编辑 `~/.twm/config.toml`**，加一条：
-   ```toml
-   [[window]]
-   name = "My App"          # 仅日志/可读性用
-   process = "myapp.exe"    # 进程映像 basename：大小写不敏感、与安装路径无关
-   class = "MyWindowClass"  # 可选；建议填——见下"精度"
-   ```
-3. **重启 twm**（配置启动时加载，改完必须重启；托盘退出再起或 Alt+Shift+Q）。
-4. **验证**：启动该 app → 窗应自动入局平铺；日志（`%LOCALAPPDATA%\twm\twm.log`）
-   出现 `manage 0x... '标题' (monitor #N)` 即收编成功。没平铺 → 回第 1 步核对
-   进程名是否写错（basename 必须完全一致，含 `.exe`）。
+**方法一（推荐，零脚本零手抄）：托盘一键收编**
 
-匹配规则（与默认条目一致）：
+1. 聚焦目标 app 的窗口（点它一下）；
+2. 托盘右键 → **收编焦点窗入平铺**；
+3. 完事——twm 自动读该窗的进程名+类名、追加进 `~/.twm/config.toml`、
+   热加载、**立即入局平铺**（日志出现 `adopt: 0x... managed=true` 即成功）。
+
+**方法二（手工编辑配置）**
+
+```toml
+[[window]]
+name = "My App"          # 仅日志/可读性用
+process = "myapp.exe"    # 进程映像 basename：大小写不敏感、与安装路径无关
+class = "MyWindowClass"  # 可选；建议填——见下"精度"
+```
+
+进程名可在任务管理器"详细信息"页看；改完**重启 twm**（配置启动时加载）。
+
+匹配规则：
 
 - 条目内 `class` 与 `process` **同时存在取交集（AND）**；只其一则单键匹配；
   条目间取并集；全部大小写不敏感。

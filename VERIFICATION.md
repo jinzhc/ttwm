@@ -57,7 +57,8 @@ twm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\twm\twm.log`。
 |---|---|------|---------|
 | F1 | 标题栏拖拽预览+重排 | 真鼠标或合成拖拽 | 拖中绿罩高亮落点分区；放手吸附+排名序重排（日志 `drag rank`） |
 | F2 | Win+/ 意图屏 | 光标放副屏按 Win+/ | 日志 `intent monitor #0 (cursor)`；新窗落副屏 |
-| F3 | 托盘菜单 | 右键托盘 | 菜单三项；开机自启勾选写/删 HKCU Run 值 `twm` |
+| F3 | 托盘菜单 | 右键托盘 | 菜单四项；开机自启勾选写/删 HKCU Run 值 `twm` |
+| F6 | 托盘收编焦点窗 | 聚焦非白名单窗→点"收编焦点窗入平铺" | 配置追加条目 + 立即平铺 + 日志 `adopt: ... managed=true` |
 | F4 | 无控制台 | 双击 exe / 后台启动 | 无控制台窗口；`MainWindowHandle` 非 ConsoleWindowClass |
 | F5 | 单实例 | 二次启动 | 第二实例静默退出（`already running`） |
 

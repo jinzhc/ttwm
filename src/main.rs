@@ -120,10 +120,14 @@ fn hw(h: H) -> HWND {
 }
 
 /// v1 白名单：Windows Terminal 窗口类（wt.exe 只是启动器）。配置化是下一版。
-/// v1.6：白名单配置驱动（~/.twm/config.toml）；进程名主键、路径无关
-static CONFIG: std::sync::OnceLock<config::Config> = std::sync::OnceLock::new();
-fn cfg() -> &'static config::Config {
-    CONFIG.get().expect("config not initialized")
+/// v1.6：白名单配置驱动（~/.twm/config.toml）；进程名主键、路径无关。
+/// v1.7：Mutex（托盘"收编焦点窗"热重载写配置）
+static CONFIG: std::sync::Mutex<config::Config> = std::sync::Mutex::new(config::Config {
+    new_terminal: String::new(),
+    windows: Vec::new(),
+});
+fn cfg() -> std::sync::MutexGuard<'static, config::Config> {
+    CONFIG.lock().unwrap_or_else(|e| e.into_inner())
 }
 const VK_LBUTTON_RAW: i32 = 0x01;
 
@@ -133,6 +137,7 @@ const TRAY_ID: u32 = 1;
 const MENU_LOG: u32 = 101;
 const MENU_EXIT: u32 = 100;
 const MENU_AUTOSTART: u32 = 102;
+const MENU_ADOPT: u32 = 103;
 
 const HK_WIN_SLASH: i32 = 5;
 const HK_QUIT: i32 = 6;
@@ -961,6 +966,8 @@ unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let t_log = widen("打开日志");
     let t_exit = widen("退出");
     let t_auto = widen("开机自启");
+    let t_adopt = widen("收编焦点窗入平铺");
+    let _ = AppendMenuW(menu, MF_STRING, MENU_ADOPT as usize, PCWSTR(t_adopt.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, MENU_LOG as usize, PCWSTR(t_log.as_ptr()));
     let on = unsafe { autostart_is_on() };
     let auto_flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -969,6 +976,90 @@ unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, None, hwnd, None);
     let _ = DestroyMenu(menu);
+}
+
+/// 托盘"收编焦点窗入平铺"（v1.7）：读焦点窗 class+进程名 → 追加
+/// ~/.twm/config.toml → 热重载 → 立即入局平铺。用户流程零脚本：聚焦
+/// 目标窗 → 点菜单 → 完事（probe 脚本从此只是仓库开发工具）。
+unsafe fn adopt_focused() {
+    fn esc(s: &str) -> String {
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+    let h = GetForegroundWindow().0 as isize;
+    if h == 0 {
+        tlog!("[twm] adopt: 无焦点窗");
+        return;
+    }
+    if GetWindow(hw(h), GW_OWNER).map_or(false, |o| o.0 as isize != 0) {
+        tlog!("[twm] adopt: 焦点窗非顶层（有 owner），跳过");
+        return;
+    }
+    let class = class_of(h);
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hw(h), Some(&mut pid));
+    let process = process_basename(pid).unwrap_or_default();
+    if process.is_empty() {
+        tlog!("[twm] adopt: 进程名查询失败，跳过");
+        return;
+    }
+    if cfg().matches(
+        if class.is_empty() { None } else { Some(class.as_str()) },
+        Some(&process),
+    ) {
+        tlog!("[twm] adopt: 已在白名单（{process}）");
+        return;
+    }
+    // 追加配置条目（name 用窗口标题，空则进程名；转义引号/反斜杠）
+    let title = win_title(h);
+    let name = if title.is_empty() { process.clone() } else { title };
+    let entry = format!(
+        "\n[[window]]\nname = \"{}\"\nclass = \"{}\"\nprocess = \"{}\"\n",
+        esc(&name),
+        esc(&class),
+        esc(&process)
+    );
+    let path = config::config_path();
+    use std::io::Write;
+    let mut file_ok = match std::fs::OpenOptions::new().append(true).open(&path) {
+        Ok(mut f) => f.write_all(entry.as_bytes()).is_ok(),
+        Err(e) => {
+            tlog!("[twm] adopt: 配置文件打开失败 {e}");
+            false
+        }
+    };
+    // 热重载（解析失败保留旧配置，不回滚文件——下次启动仍会读文件，
+    // 故失败时提示用户手动检查）
+    match std::fs::read_to_string(&path) {
+        Ok(t) => match config::parse(&t) {
+            Ok(c) => {
+                *cfg() = c;
+            }
+            Err(e) => {
+                file_ok = false;
+                tlog!("[twm] adopt: 配置重载失败（保留旧配置）{e}");
+            }
+        },
+        Err(_) => {}
+    }
+    if !file_ok {
+        tlog!("[twm] adopt: 配置写入/重载异常，请手动检查 {}", path.display());
+        return;
+    }
+    // 立即入局：命中新白名单 → manage + normalize
+    let mut managed_now = false;
+    with_state(|st| {
+        let mut dirty = Vec::new();
+        if !st.managed.contains_key(&h) && is_whitelist_top_level(h) {
+            manage(st, h, &mut dirty);
+        }
+        for mi in dirty {
+            normalize(st, mi);
+        }
+        managed_now = st.managed.contains_key(&h);
+    });
+    tlog!(
+        "[twm] adopt: {h:#X} process={process} class={class} managed={managed_now}"
+    );
 }
 
 // ---------------------------------------------------------------- 开机自启
@@ -1124,6 +1215,7 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                     let ok = unsafe { autostart_set(!on) };
                     tlog!("[twm] autostart -> {} (ok={})", !on, ok);
                 }
+                MENU_ADOPT => unsafe { adopt_focused() },
                 MENU_LOG => {
                     let _ = Command::new("notepad").arg(log_path()).spawn();
                 }
@@ -1258,7 +1350,7 @@ fn main() {
     for w in &cfg.windows {
         tlog!("[twm]   whitelist: {} process={:?} class={:?}", w.name, w.process, w.class);
     }
-    let _ = CONFIG.set(cfg);
+    *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
     MAIN_HWND.store(mhwnd.0 as isize, Ordering::Release);
     unsafe { add_tray_icon(mhwnd) };
 
