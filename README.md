@@ -61,23 +61,20 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
 
 ## 如何将自定义 app 纳入平铺 scope
 
-**方法一（推荐，零脚本零手抄）：托盘一键收编**
-
-1. 聚焦目标 app 的窗口（点它一下）；
-2. 托盘右键 → **收编焦点窗入平铺**；
-3. 完事——twm 自动读该窗的进程名+类名、追加进 `~/.twm/config.toml`、
-   热加载、**立即入局平铺**（日志出现 `adopt: 0x... managed=true` 即成功）。
-
-**方法二（手工编辑配置）**
-
-```toml
-[[window]]
-name = "My App"          # 仅日志/可读性用
-process = "myapp.exe"    # 进程映像 basename：大小写不敏感、与安装路径无关
-class = "MyWindowClass"  # 可选；建议填——见下"精度"
-```
-
-进程名可在任务管理器"详细信息"页看；改完**重启 twm**（配置启动时加载）。
+1. **查进程名**：打开目标 app → 任务管理器 → "详细信息"页 → 找到它的进程名
+   （如 `arke.exe`）。
+2. **写配置**：`~/.twm/config.toml` 加一条：
+   ```toml
+   [[window]]
+   name = "My App"          # 仅日志/可读性用
+   process = "arke.exe"     # 进程映像 basename：大小写不敏感、与安装路径无关
+   ```
+   `class` 是可选精度键（见下），不写就只按进程名匹配。
+3. **重启 twm**（配置启动时加载）。
+4. **验证**：启动该 app → 窗自动入局平铺；日志（`%LOCALAPPDATA%\twm\twm.log`）
+   出现 `manage 0x... '标题' class=... process=... (monitor #N)` 即成功。
+   **这行的 class/process 是 twm 自读的准确值**——想要精度（防同进程辅助窗
+   误收编，见下）时把日志里的 `class=` 抄进配置条目即可，全程零工具。
 
 匹配规则：
 
@@ -85,7 +82,7 @@ class = "MyWindowClass"  # 可选；建议填——见下"精度"
   条目间取并集；全部大小写不敏感。
 - **精度建议**：同进程可能有辅助顶层窗（XAML island、隐藏工具窗）——填上
   `class` 做 AND 可避免把它们误收编占槽（v1.6 教训：OR 语义曾把 WT 的
-  XAML island 收编，薄条占槽挤走真窗）。
+  XAML island 收编，薄条占槽挤走真窗）。class 值从第 4 步的 manage 日志行抄。
 - `process` 只写 basename（不带路径）→ Store 版/便携版/任意安装目录都命中。
 - 跑在终端里的 TUI app 无需单独配置：随终端窗平铺自动覆盖。
 - app 改名/更新映像名后需同步改配置（basename 完全匹配）。
@@ -103,7 +100,8 @@ class = "MyWindowClass"  # 可选；建议填——见下"精度"
 
 ## 分发说明
 
-- **分发物** = `twm.exe`（+ 可选 `twm.pdb` + 本 README + sha256）。
+- **分发物 = `twm.exe` 单文件**（用户定原则：只分发 exe）。文档在仓库
+  README.md；pdb 仅崩溃取证按需单独给，不随包。
 - `tools/*.ps1`（probe-windows / release 等）= 仓库开发/测试脚本，**不进分发**。
 - 未签名 exe：SmartScreen 可能首跑警告（"更多信息 → 仍要运行"）；公司机器
   EDR 可能隔离——需加白/签名，非 twm 缺陷。

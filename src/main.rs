@@ -137,19 +137,6 @@ const TRAY_ID: u32 = 1;
 const MENU_LOG: u32 = 101;
 const MENU_EXIT: u32 = 100;
 const MENU_AUTOSTART: u32 = 102;
-const MENU_ADOPT: u32 = 103;
-
-/// 用户焦点记忆（adopt 回退目标）：FOREGROUND 事件里跳过自身/任务栏/桌面后更新
-static LAST_USER_FOCUS: AtomicIsize = AtomicIsize::new(0);
-
-/// adopt/焦点记忆的共同黑名单：twm 自身窗口、任务栏、桌面——这些"前台"
-/// 不代表用户想操作的应用
-fn is_adopt_deny_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "twm_msg_window" | "twm_overlay" | "Shell_TrayWnd" | "Progman" | "WorkerW"
-    )
-}
 
 const HK_WIN_SLASH: i32 = 5;
 const HK_QUIT: i32 = 6;
@@ -510,9 +497,13 @@ unsafe fn manage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
         // 创建即最大化（ELY 前科）：自动还原收进布局
         let _ = ShowWindow(hw(h), SW_RESTORE);
     }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hw(h), Some(&mut pid));
     tlog!(
-        "[twm] manage {h:#X} '{}' (monitor #{mi}{})",
+        "[twm] manage {h:#X} '{}' class={} process={} (monitor #{mi}{})",
         win_title(h),
+        class_of(h),
+        process_basename(pid).unwrap_or_default(),
         if zoomed { ", was-maximized->restore" } else { "" }
     );
 }
@@ -629,13 +620,6 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             st.focus_managed = managed_now;
             if managed_now {
                 st.last_focus = Some(h);
-            }
-            // 用户焦点记忆（adopt 回退用）：跳过自身窗口/任务栏/桌面
-            // （托盘菜单 SetForegroundWindow 与点任务栏都会抢前台，
-            //  不跳过则 adopt 会收编错对象——v1.7.0 实测收编了自己）
-            let cls = class_of(h);
-            if !is_adopt_deny_class(&cls) {
-                LAST_USER_FOCUS.store(h, Ordering::Release);
             }
             tlog!("[twm] fg {h:#X} managed={managed_now}");
         }
@@ -985,8 +969,6 @@ unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let t_log = widen("打开日志");
     let t_exit = widen("退出");
     let t_auto = widen("开机自启");
-    let t_adopt = widen("收编焦点窗入平铺");
-    let _ = AppendMenuW(menu, MF_STRING, MENU_ADOPT as usize, PCWSTR(t_adopt.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, MENU_LOG as usize, PCWSTR(t_log.as_ptr()));
     let on = unsafe { autostart_is_on() };
     let auto_flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -995,103 +977,6 @@ unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, None, hwnd, None);
     let _ = DestroyMenu(menu);
-}
-
-/// 托盘"收编焦点窗入平铺"（v1.7）：读焦点窗 class+进程名 → 追加
-/// ~/.twm/config.toml → 热重载 → 立即入局平铺。用户流程零脚本：聚焦
-/// 目标窗 → 点菜单 → 完事（probe 脚本从此只是仓库开发工具）。
-unsafe fn adopt_focused() {
-    fn esc(s: &str) -> String {
-        s.replace('\\', "\\\\").replace('"', "\\\"")
-    }
-    let mut h = GetForegroundWindow().0 as isize;
-    // 菜单点击瞬间的前台通常不是用户想操作的应用（托盘菜单
-    // SetForegroundWindow / 任务栏抢前台）→ 回退用户焦点记忆
-    if h == 0 || is_adopt_deny_class(&class_of(h)) {
-        let last = LAST_USER_FOCUS.load(Ordering::Acquire);
-        if last != 0 && !is_adopt_deny_class(&class_of(last)) {
-            tlog!("[twm] adopt: 前台非用户窗，回退焦点记忆 {last:#X}");
-            h = last;
-        }
-    }
-    if h == 0 {
-        tlog!("[twm] adopt: 无焦点窗");
-        return;
-    }
-    if is_adopt_deny_class(&class_of(h)) {
-        tlog!("[twm] adopt: 焦点窗在黑名单（自身/任务栏/桌面），跳过");
-        return;
-    }
-    if GetWindow(hw(h), GW_OWNER).map_or(false, |o| o.0 as isize != 0) {
-        tlog!("[twm] adopt: 焦点窗非顶层（有 owner），跳过");
-        return;
-    }
-    let class = class_of(h);
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hw(h), Some(&mut pid));
-    let process = process_basename(pid).unwrap_or_default();
-    if process.is_empty() {
-        tlog!("[twm] adopt: 进程名查询失败，跳过");
-        return;
-    }
-    if cfg().matches(
-        if class.is_empty() { None } else { Some(class.as_str()) },
-        Some(&process),
-    ) {
-        tlog!("[twm] adopt: 已在白名单（{process}）");
-        return;
-    }
-    // 追加配置条目（name 用窗口标题，空则进程名；转义引号/反斜杠）
-    let title = win_title(h);
-    let name = if title.is_empty() { process.clone() } else { title };
-    let entry = format!(
-        "\n[[window]]\nname = \"{}\"\nclass = \"{}\"\nprocess = \"{}\"\n",
-        esc(&name),
-        esc(&class),
-        esc(&process)
-    );
-    let path = config::config_path();
-    use std::io::Write;
-    let mut file_ok = match std::fs::OpenOptions::new().append(true).open(&path) {
-        Ok(mut f) => f.write_all(entry.as_bytes()).is_ok(),
-        Err(e) => {
-            tlog!("[twm] adopt: 配置文件打开失败 {e}");
-            false
-        }
-    };
-    // 热重载（解析失败保留旧配置，不回滚文件——下次启动仍会读文件，
-    // 故失败时提示用户手动检查）
-    match std::fs::read_to_string(&path) {
-        Ok(t) => match config::parse(&t) {
-            Ok(c) => {
-                *cfg() = c;
-            }
-            Err(e) => {
-                file_ok = false;
-                tlog!("[twm] adopt: 配置重载失败（保留旧配置）{e}");
-            }
-        },
-        Err(_) => {}
-    }
-    if !file_ok {
-        tlog!("[twm] adopt: 配置写入/重载异常，请手动检查 {}", path.display());
-        return;
-    }
-    // 立即入局：命中新白名单 → manage + normalize
-    let mut managed_now = false;
-    with_state(|st| {
-        let mut dirty = Vec::new();
-        if !st.managed.contains_key(&h) && is_whitelist_top_level(h) {
-            manage(st, h, &mut dirty);
-        }
-        for mi in dirty {
-            normalize(st, mi);
-        }
-        managed_now = st.managed.contains_key(&h);
-    });
-    tlog!(
-        "[twm] adopt: {h:#X} process={process} class={class} managed={managed_now}"
-    );
 }
 
 // ---------------------------------------------------------------- 开机自启
@@ -1247,7 +1132,6 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                     let ok = unsafe { autostart_set(!on) };
                     tlog!("[twm] autostart -> {} (ok={})", !on, ok);
                 }
-                MENU_ADOPT => unsafe { adopt_focused() },
                 MENU_LOG => {
                     let _ = Command::new("notepad").arg(log_path()).spawn();
                 }
