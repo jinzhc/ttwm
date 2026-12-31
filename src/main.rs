@@ -86,6 +86,11 @@ struct State {
     last_focus: Option<H>,
     focus_managed: bool, // 当前前台是否为被管窗口（绿框自愈依据）
     intent: Option<(usize, std::time::Instant)>, // Win+/ 意图屏（3 秒内有效）
+    // 拖动落点（竞态免疫）：LMB 按住期间 LOCATIONCHANGE 实时记录窗口矩形，
+    // MOVESIZEEND 用记录值判落点。原因：拖动末次 LOCATIONCHANGE 的 drain 可能
+    // 在按键已释放后跑 normalize 把窗口吸回原槽——MOVESIZEEND 到达时活矩形
+    // 已不是落点（2026-12-31 实测：所有落点被判成原槽，拖动重排看似失效）
+    drag_rect: Option<(H, (i32, i32, i32, i32))>, // (hwnd, left, top, w, h)
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -403,7 +408,19 @@ unsafe fn unmanage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
 }
 
 unsafe fn handle_drag_end(st: &mut State, h: H, mi: usize, dirty: &mut Vec<usize>) {
-    let mi_now = monitor_index_of(st, h);
+    // 落点 = 拖动期间记录的矩形（竞态免疫）；缺失时退回落点活矩形
+    let (l, t, w, hh) = match st.drag_rect.take() {
+        Some((dh, r)) if dh == h => r,
+        _ => {
+            let r = window_rect(h);
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+        }
+    };
+    let c = POINT {
+        x: l + w / 2,
+        y: t + hh / 2,
+    };
+    let mi_now = monitor_index_of_point(st, c);
     if mi_now != mi {
         // 跨屏拖动：用户主动离场——移出旧屏排名，落点保持浮动
         println!("[twm] drag off-monitor: {h:#X} released（留在落点浮动）");
@@ -412,7 +429,6 @@ unsafe fn handle_drag_end(st: &mut State, h: H, mi: usize, dirty: &mut Vec<usize
     }
     let n = st.monitors[mi].order.len();
     let rects = layout::to_pixels(&layout::slots(n), &st.monitors[mi].wa);
-    let c = window_center(h);
     let mut best: Option<(usize, i64)> = None;
     for (i, r) in rects.iter().enumerate() {
         let rx = r.x + r.w / 2;
@@ -454,6 +470,20 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
         EVENT_OBJECT_LOCATIONCHANGE => {
             if let Some(&mi) = st.managed.get(&h) {
                 dirty.push(mi);
+            }
+            // LMB 按住 = 用户正在拖：实时记录落点矩形（handle_drag_end 信任
+            // 该记录而非活矩形，消除"MOVESIZEEND 前已被吸回原槽"的竞态）
+            if (GetAsyncKeyState(VK_LBUTTON_RAW) as u16 & 0x8000) != 0 {
+                let r = window_rect(h);
+                st.drag_rect = Some((
+                    h,
+                    (
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                    ),
+                ));
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
@@ -801,23 +831,34 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             match wp.0 as i32 {
                 HK_QUIT => PostQuitMessage(0),
                 HK_WIN_SLASH => {
-                    // 意图屏：前台窗口所在屏（兜底：最后聚焦的被管窗所在屏）
-                    let mi = {
+                    // 意图屏：前台是被管窗 → 其所在屏；焦点在非被管窗/桌面 →
+                    // 鼠标光标所在屏（点目标屏再 Win+/ 即开在目标屏，2026-12-31
+                    // 用户诉求：旧规则取前台窗中心，点副屏桌面时前台=Progman，
+                    // 中心落主屏 → 永远开主屏）；兜底最后聚焦的被管窗所在屏
+                    let (mi, src) = {
                         let mut g = STATE.lock().unwrap();
                         let st = g.as_mut().unwrap();
                         let fg_h = GetForegroundWindow().0 as isize;
-                        let m = if fg_h != 0 {
-                            let c = window_center(fg_h);
-                            monitor_index_of_point(st, c)
-                        } else {
-                            st.last_focus
-                                .and_then(|h| st.managed.get(&h).copied())
-                                .unwrap_or(0)
+                        let (m, src) = match st.managed.get(&fg_h).copied() {
+                            Some(mi) => (mi, "focus-managed"),
+                            None => {
+                                let mut pt = POINT { x: 0, y: 0 };
+                                if GetCursorPos(&mut pt).is_ok() {
+                                    (monitor_index_of_point(st, pt), "cursor")
+                                } else {
+                                    (
+                                        st.last_focus
+                                            .and_then(|h| st.managed.get(&h).copied())
+                                            .unwrap_or(0),
+                                        "last-focus",
+                                    )
+                                }
+                            }
                         };
                         st.intent = Some((m, std::time::Instant::now()));
-                        m
+                        (m, src)
                     };
-                    println!("[twm] Win+/ -> intent monitor #{mi}");
+                    println!("[twm] Win+/ -> intent monitor #{mi} ({src})");
                     spawn_wt();
                 }
                 id => {
@@ -912,6 +953,7 @@ fn main() {
             last_focus: None,
             focus_managed: false,
             intent: None,
+            drag_rect: None,
         });
         build_monitors(st);
         SCAN_LIST.with(|s| s.borrow_mut().clear());
