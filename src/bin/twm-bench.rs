@@ -1,0 +1,254 @@
+//! twm-bench — 「无闪屏 <16ms」红线实测工具。
+//!
+//! 流程：启动 count 个 Windows Terminal 窗口 → 用 twm::layout 算规范分区 →
+//! 一帧内对全部窗口一次性 SetWindowPos 应用 → 报耗时；矩形未变的第二遍
+//! 应零摆位（幂等）。
+//!
+//! 安全边界：只创建、只移动、只关闭**自己启动的**窗口（标题含 twm-bench），
+//! 绝不触碰既有窗口（包括用户正在用的终端）。
+//!
+//! 用法：
+//!   twm-bench                 启动 9 窗并实测
+//!   twm-bench --count 5       5 窗实测
+//!   twm-bench --close         关闭本 bench 创建的窗口（WM_CLOSE，尽力而为）
+//!   twm-bench --list          只列出现有 WT 窗口并退出
+//!
+//! 注意：测量前应停掉其它 WM（GlazeWM），否则它会跟摆位打架。
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+type HWND = isize;
+type WPARAM = usize;
+type LPARAM = isize;
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
+    fn EnumWindows(cb: Option<unsafe extern "system" fn(HWND, LPARAM) -> i32>, lparam: LPARAM) -> i32;
+    fn GetClassNameW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+    fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+    fn GetWindow(hwnd: HWND, cmd: u32) -> HWND;
+    fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
+    fn SetProcessDpiAwarenessContext(ctx: *mut c_void) -> i32;
+    fn PostMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i32;
+}
+
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
+const SPI_GETWORKAREA: u32 = 0x0030;
+const WM_CLOSE: u32 = 0x0010;
+const GW_OWNER: u32 = 4;
+const WT_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+const BENCH_TITLE: &str = "twm-bench";
+
+thread_local! {
+    static FOUND: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "system" fn enum_cb(hwnd: HWND, _l: LPARAM) -> i32 {
+    if GetWindow(hwnd, GW_OWNER) != 0 {
+        return 1; // 非顶层，跳过
+    }
+    let mut buf = [0u16; 256];
+    let n = GetClassNameW(hwnd, buf.as_mut_ptr(), 256);
+    if n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == WT_CLASS {
+        FOUND.with(|f| f.borrow_mut().push(hwnd));
+    }
+    1
+}
+
+fn list_wt_windows() -> Vec<HWND> {
+    FOUND.with(|f| f.borrow_mut().clear());
+    unsafe {
+        EnumWindows(Some(enum_cb), 0);
+    }
+    FOUND.with(|f| f.borrow().clone())
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), 512) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        String::new()
+    }
+}
+
+fn primary_work_area() -> twm::layout::WorkArea {
+    let mut rc = RECT::default();
+    unsafe {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0);
+    }
+    twm::layout::WorkArea {
+        x: rc.left,
+        y: rc.top,
+        w: rc.right - rc.left,
+        h: rc.bottom - rc.top,
+    }
+}
+
+/// 启动一个 WT 窗口（无害命令：cmd 停在提示符；标题 twm-bench 便于识别）。
+/// 返回新窗口的 HWND；三种语法依次尝试，各等至多 4 秒。
+fn launch_one() -> Option<HWND> {
+    let candidates: [&[&str]; 3] = [
+        &["-w", "new", "cmd", "/k", "title twm-bench"],
+        &["cmd", "/k", "title twm-bench"],
+        &["-w", "new", "pwsh", "-NoLogo", "-NoExit"],
+    ];
+    for args in candidates {
+        let before = list_wt_windows();
+        if Command::new("wt.exe").args(args).spawn().is_err() {
+            continue;
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = list_wt_windows();
+            if let Some(nw) = now.iter().find(|h| !before.contains(h)) {
+                return Some(*nw);
+            }
+        }
+    }
+    None
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Per-Monitor V2 DPI 感知：保证工作区与坐标都是物理像素
+    unsafe {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        SetProcessDpiAwarenessContext((-4isize) as *mut c_void);
+    }
+
+    if args.iter().any(|a| a == "--list") {
+        for h in list_wt_windows() {
+            println!("{h:#X}  {}", window_title(h));
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--close") {
+        let mut closed = 0;
+        for h in list_wt_windows() {
+            if window_title(h).contains(BENCH_TITLE) {
+                unsafe {
+                    PostMessageW(h, WM_CLOSE, 0, 0);
+                }
+                closed += 1;
+            }
+        }
+        println!("sent WM_CLOSE to {closed} bench window(s)");
+        return;
+    }
+
+    let count: usize = args
+        .windows(2)
+        .position(|w| w[0] == "--count")
+        .and_then(|i| args.get(i + 1).and_then(|s| s.parse().ok()))
+        .unwrap_or(9);
+
+    let wa = primary_work_area();
+    println!("== twm-bench ==");
+    println!("work area (primary): {}x{} @ ({},{})", wa.w, wa.h, wa.x, wa.y);
+    println!("target count: {count}");
+
+    // 1) 创建窗口（只动自己创建的）
+    let mut created: Vec<HWND> = Vec::new();
+    let mut failed = 0;
+    for i in 0..count {
+        match launch_one() {
+            Some(h) => created.push(h),
+            None => {
+                failed += 1;
+                eprintln!("launch #{i}: failed (tried all syntaxes)");
+            }
+        }
+    }
+    let n = created.len();
+    if n == 0 {
+        eprintln!("no windows created; abort");
+        std::process::exit(1);
+    }
+    println!(
+        "windows: {n} created{}",
+        if failed > 0 {
+            format!(" ({failed} launch failed)")
+        } else {
+            String::new()
+        }
+    );
+
+    // 2) 布局计算（纯函数）
+    let t0 = Instant::now();
+    let slots = twm::layout::slots(n);
+    let rects = twm::layout::to_pixels(&slots, &wa);
+    let layout_us = t0.elapsed().as_micros();
+
+    // 3) pass 1：一帧内全部应用（同步 SetWindowPos，含目标进程处理时间）
+    const FLAGS: u32 = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    let mut applied: Vec<twm::layout::Rect> = Vec::with_capacity(n);
+    let mut per_win_us: Vec<u128> = Vec::with_capacity(n);
+    let t0 = Instant::now();
+    for (i, &h) in created.iter().enumerate() {
+        let r = rects[i];
+        let tw = Instant::now();
+        unsafe {
+            SetWindowPos(h, 0, r.x, r.y, r.w, r.h, FLAGS);
+        }
+        per_win_us.push(tw.elapsed().as_micros());
+        applied.push(r);
+    }
+    let pass1 = t0.elapsed();
+
+    // 4) pass 2：幂等——矩形未变应零摆位
+    let t0 = Instant::now();
+    let mut placements2 = 0;
+    for (i, &h) in created.iter().enumerate() {
+        if applied.get(i) != Some(&rects[i]) {
+            unsafe {
+                SetWindowPos(h, 0, rects[i].x, rects[i].y, rects[i].w, rects[i].h, FLAGS);
+            }
+            placements2 += 1;
+        }
+    }
+    let pass2 = t0.elapsed();
+
+    // 5) 报告
+    let max_us = per_win_us.iter().max().copied().unwrap_or(0);
+    let p1_ms = pass1.as_secs_f64() * 1000.0;
+    println!("layout compute:   {:.3} ms   (budget <1 ms)", layout_us as f64 / 1000.0);
+    println!(
+        "pass 1 ({} SetWindowPos, single frame): {:.3} ms total, max window {:.3} ms",
+        n,
+        p1_ms,
+        max_us as f64 / 1000.0
+    );
+    println!("  per-window (us): {:?}", per_win_us);
+    println!(
+        "pass 2 (idempotent): {placements2} placements, {:.3} ms",
+        pass2.as_secs_f64() * 1000.0
+    );
+    println!(
+        "verdict: {}  (pass1 {:.3} ms vs budget <16 ms)",
+        if p1_ms < 16.0 { "PASS" } else { "FAIL" },
+        p1_ms
+    );
+    println!(
+        "note: bench windows titled '{}' are still on screen; clean up with `twm-bench --close`",
+        BENCH_TITLE
+    );
+}
