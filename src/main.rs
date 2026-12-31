@@ -141,6 +141,11 @@ unsafe extern "system" fn win_event_cb_inner(
     if h == 0 {
         return;
     }
+    // overlay 自己的位置变化不进队列（否则 drain→show→SetWindowPos→LOCATIONCHANGE
+    // →drain 自激风暴，2026-12-31 实测每秒数百次）
+    if h == OVERLAY_HWND.load(Ordering::Acquire) {
+        return;
+    }
     QUEUE.lock().unwrap().push((event, h));
     if !PENDING.swap(true, Ordering::AcqRel) {
         let m = MAIN_HWND.load(Ordering::Acquire);
@@ -545,6 +550,7 @@ unsafe fn build_monitors(st: &mut State) {
 // 同一基础设施下一轮复用做拖动目标预览。
 
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
+static LAST_OV_RECT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 
 unsafe fn create_overlay() -> Option<HWND> {
     let class_name: Vec<u16> = "twm_overlay\0".encode_utf16().collect();
@@ -558,7 +564,8 @@ unsafe fn create_overlay() -> Option<HWND> {
     };
     RegisterClassExW(&wc);
     let hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            | WS_EX_TOPMOST,
         PCWSTR(class_name.as_ptr()),
         PCWSTR::null(),
         WS_POPUP,
@@ -610,13 +617,31 @@ unsafe fn show_focus_overlay(h: H) {
         return;
     }
     if let Some(e) = ext_bounds(h) {
+        // 残差：DWM 扩展帧边界比真实可见帧每边大约 2px（与 EDGE_COMP 同源）。
+        // 不内缩的话，屏幕边缘侧的绿环会漏到邻屏/任务栏上（2026-12-31 用户实测）。
+        const OI: i32 = 2;
+        let w = (e.right - e.left - 2 * OI).max(OI);
+        let hh = (e.bottom - e.top - 2 * OI).max(OI);
+        // 幂等：矩形没变就不动 overlay（防事件风暴 + 防无谓重绘）
+        let key = [e.left + OI, e.top + OI, w, hh];
+        {
+            let mut last = LAST_OV_RECT.lock().unwrap_or_else(|er| er.into_inner());
+            if last.as_ref() == Some(&key) {
+                return;
+            }
+            *last = Some(key);
+        }
+        println!(
+            "[twm] overlay show {h:#X} ext=[{},{},{},{}] -> ({},{},{},{})",
+            e.left, e.top, e.right, e.bottom, e.left + OI, e.top + OI, w, hh
+        );
         let _ = SetWindowPos(
             hw(ov),
             None,
-            e.left,
-            e.top,
-            e.right - e.left,
-            e.bottom - e.top,
+            e.left + OI,
+            e.top + OI,
+            w,
+            hh,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
@@ -627,6 +652,9 @@ unsafe fn hide_overlay() {
     if ov != 0 {
         let _ = ShowWindow(hw(ov), SW_HIDE);
     }
+    // 清幂等缓存：焦点回来时即使矩形相同也要重新 SHOW
+    let mut last = LAST_OV_RECT.lock().unwrap_or_else(|e| e.into_inner());
+    *last = None;
 }
 
 unsafe fn set_foreground(target: H) {
@@ -910,12 +938,17 @@ fn main() {
         if let Some(ov) = create_overlay() {
             OVERLAY_HWND.store(ov.0 as isize, Ordering::Release);
             let _ = SetTimer(Some(ov), 1, 1000, None);
+            println!("[twm] overlay created {:#X}", ov.0 as isize);
+        } else {
+            eprintln!("[twm] overlay creation FAILED");
         }
-        // 当前前台的被管窗口立即上绿框
+        // 当前前台的被管窗口立即上绿框（overlay 只靠 drain 更新的话，
+        // 启动后若无事件会一直不显示——init 必须直接摆一次）
         let fg_h = GetForegroundWindow().0 as isize;
         if st.managed.contains_key(&fg_h) {
             st.last_focus = Some(fg_h);
             st.focus_managed = true;
+            show_focus_overlay(fg_h);
         }
         println!(
             "[twm] init: {} monitor(s), {} managed window(s)",
