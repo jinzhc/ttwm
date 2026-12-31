@@ -69,6 +69,10 @@ twm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\twm\twm.log`。
 
 ## 报告模板
 
+报告写 `verification-reports/v<Version>.md`（**local-only，不进 git**——
+用户定 2026-12-31；.gitignore 已排除）。`tools/verify.ps1 -Version X.Y.Z`
+跑自动项并写报告（AUTO 段标记保护，人工补填段重跑不毁）。
+
 ```
 ## 验证报告 v<X.Y.Z>（commit <hash>）
 - A1 .. G1: PASS/FAIL/PENDING（证据：日志行/截图路径/像素结果）
