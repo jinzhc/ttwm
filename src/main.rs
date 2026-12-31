@@ -408,6 +408,9 @@ unsafe fn normalize(st: &mut State, mi: usize) {
             continue; // 实际已在位
         }
         if lmb_down || st.drag_preview == Some(h) {
+            if st.drag_preview == Some(h) {
+                tlog!("[dbg] normalize yield {h:#X} (drag_preview)");
+            }
             continue; // 用户正在拖该窗（MOVESIZESTART..END 区间或 LMB 按住）：让位摆位
         }
         if let Err(e) = SetWindowPos(
@@ -546,11 +549,13 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
         }
         EVENT_SYSTEM_MOVESIZESTART => {
             // 被管窗开始拖/缩 → 进预览模式（overlay 切高亮落点分区）
+            tlog!("[dbg] ev MOVESIZESTART {h:#X} managed={}", st.managed.contains_key(&h));
             if st.managed.contains_key(&h) {
                 st.drag_preview = Some(h);
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
+            tlog!("[dbg] ev MOVESIZEEND {h:#X}");
             st.drag_preview = None; // 先退预览，再判落点
             if let Some(&mi) = st.managed.get(&h) {
                 handle_drag_end(st, h, mi, dirty);
@@ -982,9 +987,9 @@ unsafe fn move_focus(st: &mut State, dir: (i32, i32)) {
 // 零第二套实现。钩子回调只锁短Mutex+异步 SetWindowPos，不做重活。
 
 static ALTDRAG: Mutex<Option<(H, i32, i32, i32, i32)>> = Mutex::new(None);
-// (hwnd, last_x, last_y, pos_x, pos_y)；pos = 钩子自维护的意图位置——不读回
-// GetWindowRect：async SetWindowPos 有滞后，读回滞后矩形再叠新 delta 会复合
-// 超调（2026-12-31 实测拖过头飞进邻屏被 off-monitor 判定收编）
+// (hwnd, 按下时光标 x/y, 按下时窗口 x/y)；移动用绝对式
+// newpos = win0 + (cur - grab)，逐事件自校正。增量累加会被首事件坐标
+// 空间误差放大成总偏移（2026-12-31 实测首步 -2396 vs 真实 -153，窗飞邻屏）
 
 unsafe fn top_level_under(x: i32, y: i32) -> H {
     let w = WindowFromPoint(POINT { x, y });
@@ -1004,14 +1009,15 @@ unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     if code != 0 {
         return CallNextHookEx(None, code, wp, lp);
     }
-    let info = *(lp.0 as *mut MSLLHOOKSTRUCT);
     let msg = (wp.0 as u32) & 0xFFFF;
     let mut g = ALTDRAG.lock().unwrap_or_else(|e| e.into_inner());
     match msg {
         WM_LBUTTONDOWN => {
             let alt = (GetAsyncKeyState(VK_MENU_RAW) as u16 & 0x8000) != 0;
             if alt {
-                let h = top_level_under(info.pt.x, info.pt.y);
+                let mut cur = POINT { x: 0, y: 0 };
+                let _ = GetCursorPos(&mut cur);
+                let h = top_level_under(cur.x, cur.y);
                 if h != 0 && is_managed_h(h) {
                     let mut r = RECT {
                         left: 0,
@@ -1020,36 +1026,47 @@ unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
                         bottom: 0,
                     };
                     let _ = GetWindowRect(hw(h), &mut r);
-                    *g = Some((h, info.pt.x, info.pt.y, r.left, r.top));
+                    *g = Some((h, cur.x, cur.y, r.left, r.top));
+                    tlog!(
+                        "[dbg] altdrag down {h:#X} win=({},{}) cur=({},{})",
+                        r.left,
+                        r.top,
+                        cur.x,
+                        cur.y
+                    );
                     enqueue_event(EVENT_SYSTEM_MOVESIZESTART, h); // 进预览模式
                     return LRESULT(1); // 吞掉：这次点击不给 WT
                 }
             }
         }
         WM_MOUSEMOVE => {
-            if let Some((h, lx, ly, px, py)) = g.as_mut() {
-                let dx = info.pt.x - *lx;
-                let dy = info.pt.y - *ly;
-                if dx != 0 || dy != 0 {
-                    *lx = info.pt.x;
-                    *ly = info.pt.y;
-                    *px += dx;
-                    *py += dy;
-                    let _ = SetWindowPos(
-                        hw(*h),
-                        None,
-                        *px,
-                        *py,
-                        0,
-                        0,
-                        SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
-                    );
-                }
-                return LRESULT(1); // 拖拽中的移动吞掉
+            if let Some((h, gx0, gy0, wx0, wy0)) = g.as_mut() {
+                // 绝对定位（不增量累加）：newpos = 起点 + (当前光标 - 按下光标)。
+                // 增量累加会被首事件坐标空间误差放大成总偏移（实测首步 -2396 vs
+                // 真实 -153，窗飞邻屏）；绝对式逐事件自校正，丢帧/合并免疫。
+                let mut cur = POINT { x: 0, y: 0 };
+                let _ = GetCursorPos(&mut cur);
+                let nx = *wx0 + (cur.x - *gx0);
+                let ny = *wy0 + (cur.y - *gy0);
+                tlog!("[dbg] altdrag move {h:#X} cur=({},{}) -> ({},{})", cur.x, cur.y, nx, ny);
+                let _ = SetWindowPos(
+                    hw(*h),
+                    None,
+                    nx,
+                    ny,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+                );
+                // 移动事件不吞：LL 钩子 return 1 会连系统光标移动一起抑制
+                // （2026-12-31 实测：吞 move → GetCursorPos 全程不变 → 光标冻住、
+                // 窗口不跟手）。down/up 才吞（防 WT 点击/选择争抢）
+                return CallNextHookEx(None, code, wp, lp);
             }
         }
         WM_LBUTTONUP => {
             if let Some((h, _, _, _, _)) = g.take() {
+                tlog!("[dbg] altdrag up {h:#X}");
                 enqueue_event(EVENT_SYSTEM_MOVESIZEEND, h); // 落点判定走现有管线
                 return LRESULT(1);
             }
