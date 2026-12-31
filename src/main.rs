@@ -12,7 +12,8 @@
 //! 入局的新窗强制归意图屏，解决"开在哪块屏"）。
 //!
 //! v1 边界（规格见 AGENTS.md）：
-//!   - 白名单暂硬编码 WT 类名（配置化是下一版）
+//!   - 白名单配置驱动（~/.twm/config.toml，TOML，进程名 basename 主键、
+//!     路径无关；v1.6）；首运行播种带注释默认模板；Win+/ 启动目标可配置
 //!   - 热键：Win+/ 新终端、Alt+Shift+Q 退出；注册失败仅记日志（无 LL 兜底）。
 //!     Alt+方向移焦热键 v1.5.5 删除：RegisterHotKey 全局生效会吞掉资源管理器等
 //!     应用的 Alt+Up/Left/Right 快捷键（用户实测踩坑）；移焦=鼠标点击
@@ -39,8 +40,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateBitmap, CreateSolidBrush, DeleteObject, EndPaint, EnumDisplayMonitors,
@@ -50,6 +53,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -63,6 +70,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use twm::config;
 use twm::layout::{self, WorkArea};
 
 // ---------------------------------------------------------------- 日志
@@ -112,7 +120,11 @@ fn hw(h: H) -> HWND {
 }
 
 /// v1 白名单：Windows Terminal 窗口类（wt.exe 只是启动器）。配置化是下一版。
-const WT_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+/// v1.6：白名单配置驱动（~/.twm/config.toml）；进程名主键、路径无关
+static CONFIG: std::sync::OnceLock<config::Config> = std::sync::OnceLock::new();
+fn cfg() -> &'static config::Config {
+    CONFIG.get().expect("config not initialized")
+}
 const VK_LBUTTON_RAW: i32 = 0x01;
 
 const WM_APP_TICK: u32 = 0x8001; // WM_APP + 1
@@ -332,12 +344,40 @@ unsafe fn class_of(h: H) -> String {
     }
 }
 
-/// 白名单 + 顶层判定（v1：硬编码 WT 类名）
+/// 白名单 + 顶层判定（v1.6：配置驱动多 app；class/process 任一命中，
+/// 进程名 basename 主键——路径无关、绕开 Electron/Zed 类名撞车）
 unsafe fn is_whitelist_top_level(h: H) -> bool {
     if GetWindow(hw(h), GW_OWNER).map_or(false, |o| o.0 as isize != 0) {
         return false; // 有 owner = 非顶层
     }
-    class_of(h) == WT_CLASS
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hw(h), Some(&mut pid));
+    let class = class_of(h);
+    let process = process_basename(pid);
+    cfg().matches(
+        if class.is_empty() {
+            None
+        } else {
+            Some(class.as_str())
+        },
+        process.as_deref(),
+    )
+}
+
+/// 进程映像 basename（QueryFullProcessImageNameW；SHOW 事件稀疏，无需缓存）
+unsafe fn process_basename(pid: u32) -> Option<String> {
+    let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok =
+        QueryFullProcessImageNameW(hproc, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok();
+    let _ = CloseHandle(hproc);
+    if !ok || len == 0 {
+        return None;
+    }
+    let s = String::from_utf16_lossy(&buf[..len as usize]);
+    s.rsplit(['\\', '/']).next().map(|x| x.to_string())
 }
 
 unsafe fn monitor_index_of(st: &State, h: H) -> usize {
@@ -989,7 +1029,7 @@ unsafe fn autostart_set(on: bool) -> bool {
 // ---------------------------------------------------------------- 热键 / 新终端
 
 unsafe fn spawn_wt() {
-    match Command::new("wt.exe").spawn() {
+    match Command::new(&cfg().new_terminal).spawn() {
         Ok(_) => tlog!("[twm] Win+/ -> wt.exe spawned"),
         Err(e) => tlog!("[twm] spawn wt.exe failed: {e}"),
     }
@@ -1192,6 +1232,33 @@ fn main() {
         tlog!("[twm] FATAL: message window creation failed");
         return;
     };
+
+    // v1.6：配置加载（首运行播种带注释默认模板到 ~/.twm/config.toml）
+    let cpath = config::config_path();
+    let text = match std::fs::read_to_string(&cpath) {
+        Ok(t) => t,
+        Err(_) => {
+            if let Some(dir) = cpath.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&cpath, config::default_toml());
+            tlog!("[twm] config seeded: {}", cpath.display());
+            config::default_toml()
+        }
+    };
+    let cfg = config::parse(&text).unwrap_or_else(|e| {
+        tlog!("[twm] config parse failed ({e}) -> fallback default whitelist");
+        config::parse(&config::default_toml()).expect("default must parse")
+    });
+    tlog!(
+        "[twm] whitelist {} entries; new_terminal={}",
+        cfg.windows.len(),
+        cfg.new_terminal
+    );
+    for w in &cfg.windows {
+        tlog!("[twm]   whitelist: {} process={:?} class={:?}", w.name, w.process, w.class);
+    }
+    let _ = CONFIG.set(cfg);
     MAIN_HWND.store(mhwnd.0 as isize, Ordering::Release);
     unsafe { add_tray_icon(mhwnd) };
 

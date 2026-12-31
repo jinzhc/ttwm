@@ -164,6 +164,17 @@ n=6: 3×2        n=7: 3+3+1         n=9: 3×3
 
 ## 自研技术方向（2026-12-31 定）
 
+- **白名单配置化（v1.6，2026-12-31 用户拍板）**：`~/.twm/config.toml`（TOML——
+  有注释、无 YAML 缩进陷阱、显式引号，对小白最友好；首运行自动播种带注释
+  默认模板）。匹配主键 = **进程映像 basename**（路径无关：Store/便携版/任意
+  安装目录都命中；绕开类名撞车：Electron 全共享 Chrome_WidgetWin_1、ELY 撞
+  Zed::Window）；条目内 class/process 任一命中、条目间并集。Win+/ 启动目标
+  配置化（new_terminal，默认 wt.exe）；平铺挂 SHOW 事件 → 启动方式无关
+  （Start menu 等自动纳入）。默认清单 = 用户 trio（wt/ely/warp）+ GitHub
+  star top5（terminal 105.8k / alacritty 66.8k / warp 66.5k / hyper 44.7k /
+  kitty 36.3k；wezterm 30.2k 第六作可选示例）+ cmd/powershell/pwsh。
+  工具：tools/probe-windows.ps1 dump 顶层窗 class+进程名（未知 app 找名字）。
+
 - **语言：Rust + windows-rs**。理由：单文件小二进制（~1-3MB，无运行时）；无 GC，
   <16ms 预算可预测；WinEvent 回调与键盘钩子运行在每个前台进程的上下文里，
   内存安全直接关系「会不会冻结整个桌面」；windows-rs 绑定成熟。
