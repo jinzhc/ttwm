@@ -17,7 +17,13 @@
 //!   - 最小化/最大化 = 槽位保留（跳过摆位，还原自动回槽）；创建即最大化 = 自动还原入局
 //!   - 跨屏拖动 = 用户主动离场（移出布局，落点浮动）
 //!   - 单实例 = TCP 端口守卫（静默退出第二个实例）
-//!   未做：真全屏（非最大化）特判、拖动分区视觉提示、托盘图标
+//!   未做：真全屏（非最大化）特判、托盘图标
+//!
+//! v1.3 (2026-12-31)：无控制台后台运行（windows subsystem）+ 通知区常驻托盘
+//! （右键菜单：打开日志/退出）+ 日志落盘（%LOCALAPPDATA%\twm\twm.log）+
+//! 拖动目标预览（拖动中 overlay 半透明高亮落点分区）。
+
+#![windows_subsystem = "windows"]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,9 +36,12 @@ use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, EnumDisplayMonitors, FillRect,
-    GetMonitorInfoW, HBRUSH, HDC, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MonitorFromPoint, PAINTSTRUCT,
+    BeginPaint, CreateBitmap, CreateSolidBrush, DeleteObject, EndPaint, EnumDisplayMonitors,
+    FillRect, GetMonitorInfoW, HBRUSH, HDC, HMONITOR, InvalidateRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, UpdateWindow,
+};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -45,6 +54,39 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use twm::layout::{self, WorkArea};
+
+// ---------------------------------------------------------------- 日志
+// v1.3：windows subsystem 无控制台 → 日志落盘（每会话截断重写；崩溃取证靠
+// 当次日志 + PDB）。托盘"打开日志"直接取该文件。
+static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+fn log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    base.join("twm").join("twm.log")
+}
+
+fn log_write(msg: String) {
+    let mut g = LOG_FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if g.is_none() {
+        let p = log_path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // 每会话截断重写：崩溃留下当次现场；历史不保留（取证靠 PDB）
+        *g = std::fs::File::create(&p).ok();
+    }
+    if let Some(f) = g.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(f, "{msg}");
+        let _ = f.flush();
+    }
+}
+
+macro_rules! tlog {
+    ($($arg:tt)*) => { log_write(format!($($arg)*)) };
+}
 
 // 原始 FFI：仅此一函数，避开 windows-rs 的 feature/类型摩擦。
 #[link(name = "user32")]
@@ -64,6 +106,10 @@ const WT_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 const VK_LBUTTON_RAW: i32 = 0x01;
 
 const WM_APP_TICK: u32 = 0x8001; // WM_APP + 1
+const WM_TRAY: u32 = 0x8003; // 托盘回调（uCallbackMessage）
+const TRAY_ID: u32 = 1;
+const MENU_LOG: u32 = 101;
+const MENU_EXIT: u32 = 100;
 
 const HK_LEFT: i32 = 1;
 const HK_RIGHT: i32 = 2;
@@ -91,6 +137,9 @@ struct State {
     // 在按键已释放后跑 normalize 把窗口吸回原槽——MOVESIZEEND 到达时活矩形
     // 已不是落点（2026-12-31 实测：所有落点被判成原槽，拖动重排看似失效）
     drag_rect: Option<(H, (i32, i32, i32, i32))>, // (hwnd, left, top, w, h)
+    // 拖动预览：正在被拖的窗口（MOVESIZESTART..END 之间）；drain 尾部据此
+    // 把 overlay 切成"落点分区半透明高亮"模式（用户放手前看得见去向）
+    drag_preview: Option<H>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -126,7 +175,7 @@ unsafe extern "system" fn win_event_cb(
         win_event_cb_inner(hook, event, hwnd, id_object, id_child, dw_event_thread, dw_ms_time)
     }));
     if r.is_err() {
-        eprintln!("[twm] PANIC in win_event_cb (event={event:#x}) — swallowed, WM survives");
+        tlog!("[twm] PANIC in win_event_cb (event={event:#x}) — swallowed, WM survives");
     }
 }
 
@@ -364,7 +413,7 @@ unsafe fn normalize(st: &mut State, mi: usize) {
             th,
             SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE,
         ) {
-            eprintln!("[twm] SetWindowPos {h:#X} failed: {e}");
+            tlog!("[twm] SetWindowPos {h:#X} failed: {e}");
         }
     }
 }
@@ -392,7 +441,7 @@ unsafe fn manage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
         // 创建即最大化（ELY 前科）：自动还原收进布局
         let _ = ShowWindow(hw(h), SW_RESTORE);
     }
-    println!(
+    tlog!(
         "[twm] manage {h:#X} '{}' (monitor #{mi}{})",
         win_title(h),
         if zoomed { ", was-maximized->restore" } else { "" }
@@ -403,7 +452,7 @@ unsafe fn unmanage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
     if let Some(mi) = st.managed.remove(&h) {
         st.monitors[mi].order.retain(|x| *x != h);
         dirty.push(mi);
-        println!("[twm] unmanage {h:#X} '{}'（回缩重排）", win_title(h));
+        tlog!("[twm] unmanage {h:#X} '{}'（回缩重排）", win_title(h));
     }
 }
 
@@ -423,7 +472,7 @@ unsafe fn handle_drag_end(st: &mut State, h: H, mi: usize, dirty: &mut Vec<usize
     let mi_now = monitor_index_of_point(st, c);
     if mi_now != mi {
         // 跨屏拖动：用户主动离场——移出旧屏排名，落点保持浮动
-        println!("[twm] drag off-monitor: {h:#X} released（留在落点浮动）");
+        tlog!("[twm] drag off-monitor: {h:#X} released（留在落点浮动）");
         unmanage(st, h, dirty);
         return;
     }
@@ -444,7 +493,7 @@ unsafe fn handle_drag_end(st: &mut State, h: H, mi: usize, dirty: &mut Vec<usize
         if let Some(cur) = st.monitors[mi].order.iter().position(|x| *x == h) {
             if target != cur {
                 layout::move_to_rank(&mut st.monitors[mi].order, cur, target);
-                println!("[twm] drag rank {cur} -> {target}");
+                tlog!("[twm] drag rank {cur} -> {target}");
             }
         }
     }
@@ -486,7 +535,14 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
                 ));
             }
         }
+        EVENT_SYSTEM_MOVESIZESTART => {
+            // 被管窗开始拖/缩 → 进预览模式（overlay 切高亮落点分区）
+            if st.managed.contains_key(&h) {
+                st.drag_preview = Some(h);
+            }
+        }
         EVENT_SYSTEM_MOVESIZEEND => {
+            st.drag_preview = None; // 先退预览，再判落点
             if let Some(&mi) = st.managed.get(&h) {
                 handle_drag_end(st, h, mi, dirty);
             } else {
@@ -502,7 +558,7 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             if managed_now {
                 st.last_focus = Some(h);
             }
-            println!("[twm] fg {h:#X} managed={managed_now}");
+            tlog!("[twm] fg {h:#X} managed={managed_now}");
         }
         _ => {}
     }
@@ -525,8 +581,38 @@ fn drain() {
     for mi in dirty {
         unsafe { normalize(st, mi) };
     }
-    // 焦点绿框：overlay 统一在 drain 末尾更新（免疫 WT 擦除）；1s 定时器兜底漂移
-    if st.focus_managed {
+    // 焦点绿框 / 拖动预览：overlay 统一在 drain 末尾更新；1s 定时器兜底漂移
+    if let Some(p) = st.drag_preview {
+        // 预览模式：高亮"拖到哪、放手后落哪个分区"（与 handle_drag_end 同一
+        // 最近分区算法，所见即所得）；跨屏拖 = 离场浮动，不高亮
+        let mut done = false;
+        if let Some(&mi) = st.managed.get(&p) {
+            let n = st.monitors[mi].order.len();
+            if n > 0 {
+                let rects = layout::to_pixels(&layout::slots(n), &st.monitors[mi].wa);
+                let c = unsafe { window_center(p) };
+                if unsafe { monitor_index_of_point(st, c) } == mi {
+                    let mut best: Option<(usize, i64)> = None;
+                    for (i, r) in rects.iter().enumerate() {
+                        let dx = (c.x - (r.x + r.w / 2)) as i64;
+                        let dy = (c.y - (r.y + r.h / 2)) as i64;
+                        let d = dx * dx + dy * dy;
+                        if best.map_or(true, |(_, bd)| d < bd) {
+                            best = Some((i, d));
+                        }
+                    }
+                    if let Some((t, _)) = best {
+                        let r = rects[t];
+                        unsafe { set_overlay(1, r.x, r.y, r.w, r.h) };
+                        done = true;
+                    }
+                }
+            }
+        }
+        if !done {
+            unsafe { hide_overlay() };
+        }
+    } else if st.focus_managed {
         if let Some(p) = st.last_focus {
             if st.managed.contains_key(&p) {
                 unsafe { show_focus_overlay(p) };
@@ -581,6 +667,8 @@ unsafe fn build_monitors(st: &mut State) {
 
 static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAST_OV_RECT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+// 0 = 焦点绿环（不透明）；1 = 拖动预览（落点分区半透明高亮）
+static OV_MODE: AtomicIsize = AtomicIsize::new(0);
 
 unsafe fn create_overlay() -> Option<HWND> {
     let class_name: Vec<u16> = "twm_overlay\0".encode_utf16().collect();
@@ -626,54 +714,76 @@ unsafe fn paint_overlay(hwnd: HWND) {
     };
     let _ = GetClientRect(hwnd, &mut rc);
     let green = CreateSolidBrush(COLORREF(0x0076E600)); // #00e676
-    let black = CreateSolidBrush(COLORREF(0x000000));
-    let _ = FillRect(hdc, &rc, green);
-    let inner = RECT {
-        left: rc.left + 2,
-        top: rc.top + 2,
-        right: rc.right.saturating_sub(2),
-        bottom: rc.bottom.saturating_sub(2),
-    };
-    let _ = FillRect(hdc, &inner, black);
+    if OV_MODE.load(Ordering::Acquire) == 1 {
+        // 拖动预览：落点分区整块高亮（透明度由 overlay 层 alpha=90 控制）
+        let _ = FillRect(hdc, &rc, green);
+    } else {
+        // 焦点环：绿底 + 2px 内缩黑心（黑 = colorkey 全透明）
+        let black = CreateSolidBrush(COLORREF(0x000000));
+        let _ = FillRect(hdc, &rc, green);
+        let inner = RECT {
+            left: rc.left + 2,
+            top: rc.top + 2,
+            right: rc.right.saturating_sub(2),
+            bottom: rc.bottom.saturating_sub(2),
+        };
+        let _ = FillRect(hdc, &inner, black);
+        let _ = DeleteObject(black.into());
+    }
     let _ = DeleteObject(green.into());
-    let _ = DeleteObject(black.into());
     let _ = EndPaint(hwnd, &ps);
 }
 
-/// 把 overlay 贴到 h 的可见帧（DWM 扩展帧边界）上
-unsafe fn show_focus_overlay(h: H) {
+/// overlay 统一摆位：mode 0=焦点绿环（alpha 255）/ 1=拖动预览（alpha 90）。
+/// 幂等：mode 与矩形都没变就跳过（防事件风暴 + 防无谓重绘）；
+/// mode 切换时重设分层 alpha 并强制重绘。
+unsafe fn set_overlay(mode: i32, x: i32, y: i32, w: i32, h: i32) {
     let ov = OVERLAY_HWND.load(Ordering::Acquire);
     if ov == 0 {
         return;
     }
+    let cur_mode = OV_MODE.load(Ordering::Acquire) as i32;
+    let key = [x, y, w, h];
+    {
+        let mut last = LAST_OV_RECT.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() == Some(&key) && cur_mode == mode {
+            return;
+        }
+        *last = Some(key);
+    }
+    if cur_mode != mode {
+        let alpha = if mode == 0 { 255u8 } else { 90u8 };
+        let _ = SetLayeredWindowAttributes(
+            hw(ov),
+            COLORREF(0x000000),
+            alpha,
+            LWA_COLORKEY | LWA_ALPHA,
+        );
+        OV_MODE.store(mode as isize, Ordering::Release);
+        let _ = InvalidateRect(Some(hw(ov)), None, true);
+        let _ = UpdateWindow(hw(ov)); // 立即重绘，不等泵下一轮
+    }
+    tlog!("[twm] overlay show mode={mode} ({x},{y},{w},{h})");
+    let _ = SetWindowPos(
+        hw(ov),
+        None,
+        x,
+        y,
+        w,
+        h,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+}
+
+/// 把 overlay 贴到 h 的可见帧（DWM 扩展帧边界）上
+unsafe fn show_focus_overlay(h: H) {
     if let Some(e) = ext_bounds(h) {
         // 残差：DWM 扩展帧边界比真实可见帧每边大约 2px（与 EDGE_COMP 同源）。
         // 不内缩的话，屏幕边缘侧的绿环会漏到邻屏/任务栏上（2026-12-31 用户实测）。
         const OI: i32 = 2;
         let w = (e.right - e.left - 2 * OI).max(OI);
         let hh = (e.bottom - e.top - 2 * OI).max(OI);
-        // 幂等：矩形没变就不动 overlay（防事件风暴 + 防无谓重绘）
-        let key = [e.left + OI, e.top + OI, w, hh];
-        {
-            let mut last = LAST_OV_RECT.lock().unwrap_or_else(|er| er.into_inner());
-            if last.as_ref() == Some(&key) {
-                return;
-            }
-            *last = Some(key);
-        }
-        println!(
-            "[twm] overlay show {h:#X} ext=[{},{},{},{}] -> ({},{},{},{})",
-            e.left, e.top, e.right, e.bottom, e.left + OI, e.top + OI, w, hh
-        );
-        let _ = SetWindowPos(
-            hw(ov),
-            None,
-            e.left + OI,
-            e.top + OI,
-            w,
-            hh,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
+        set_overlay(0, e.left + OI, e.top + OI, w, hh);
     }
 }
 
@@ -685,6 +795,110 @@ unsafe fn hide_overlay() {
     // 清幂等缓存：焦点回来时即使矩形相同也要重新 SHOW
     let mut last = LAST_OV_RECT.lock().unwrap_or_else(|e| e.into_inner());
     *last = None;
+}
+
+// ---------------------------------------------------------------- 托盘图标
+//
+// v1.3：双击 exe 后台运行（windows subsystem，无控制台）+ 通知区常驻。
+// 图标程序化绘制（32x32 绿环，AND mask 抠透明），零资源文件、零构建依赖。
+// 右键菜单：打开日志 / 退出。
+
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+
+fn widen(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe fn make_tray_icon() -> HICON {
+    // 32x32：XOR 位图（32bpp 颜色）+ AND mask（1=透明）。环对称，
+    // 位图上下序陷阱（bottom-up）对图案无影响。
+    let w = 32i32;
+    let mut xor = vec![0u8; (w * w * 4) as usize];
+    let mut and = vec![0u8; (((w * w) + 31) / 32 * 4) as usize];
+    for y in 0..w {
+        for x in 0..w {
+            let ring = x < 3 || x >= w - 3 || y < 3 || y >= w - 3;
+            let i = (y * w + x) as usize;
+            if ring {
+                let o = i * 4;
+                xor[o] = 0x76; // B
+                xor[o + 1] = 0xE6; // G
+                xor[o + 2] = 0x00; // R
+                xor[o + 3] = 0xFF;
+            } else {
+                and[i / 8] |= 1u8 << (7 - (i % 8) as u32); // 透明
+            }
+        }
+    }
+    let hbmp_color = CreateBitmap(w, w, 1, 32, Some(xor.as_mut_ptr() as *mut _));
+    let hbmp_mask = CreateBitmap(w, w, 1, 1, Some(and.as_mut_ptr() as *mut _));
+    if hbmp_color.is_invalid() || hbmp_mask.is_invalid() {
+        tlog!("[twm] tray icon: CreateBitmap failed");
+        return HICON::default();
+    }
+    let ii = ICONINFO {
+        fIcon: true.into(),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: hbmp_mask,
+        hbmColor: hbmp_color,
+    };
+    let icon = CreateIconIndirect(&ii).unwrap_or_default();
+    let _ = DeleteObject(hbmp_mask.into());
+    let _ = DeleteObject(hbmp_color.into());
+    icon
+}
+
+unsafe fn add_tray_icon(mhwnd: HWND) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: mhwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: make_tray_icon(),
+        ..Default::default()
+    };
+    let tip = widen("tiling-wm");
+    for (i, &c) in tip.iter().enumerate().take(nid.szTip.len()) {
+        nid.szTip[i] = c;
+    }
+    if Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() {
+        TRAY_ICON.store(nid.hIcon.0 as isize, Ordering::Release);
+        tlog!("[twm] tray icon added");
+    } else {
+        tlog!("[twm] tray icon add FAILED");
+    }
+}
+
+unsafe fn remove_tray_icon() {
+    if TRAY_ICON.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hw(MAIN_HWND.load(Ordering::Acquire)),
+        uID: TRAY_ID,
+        uFlags: NIF_MESSAGE,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+    let h = TRAY_ICON.swap(0, Ordering::AcqRel);
+    if h != 0 {
+        let _ = DestroyIcon(HICON(h as *mut _));
+    }
+    tlog!("[twm] tray icon removed");
+}
+
+unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let t_log = widen("打开日志");
+    let t_exit = widen("退出");
+    let _ = AppendMenuW(menu, MF_STRING, MENU_LOG as usize, PCWSTR(t_log.as_ptr()));
+    let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, PCWSTR(t_exit.as_ptr()));
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, None, hwnd, None);
+    let _ = DestroyMenu(menu);
 }
 
 unsafe fn set_foreground(target: H) {
@@ -746,7 +960,7 @@ unsafe fn move_focus(st: &mut State, dir: (i32, i32)) {
     }
     if let Some((target, _)) = best {
         set_foreground(target);
-        println!("[twm] focus -> {target:#X} '{}'", win_title(target));
+        tlog!("[twm] focus -> {target:#X} '{}'", win_title(target));
     }
 }
 
@@ -754,8 +968,8 @@ unsafe fn move_focus(st: &mut State, dir: (i32, i32)) {
 
 unsafe fn spawn_wt() {
     match Command::new("wt.exe").spawn() {
-        Ok(_) => println!("[twm] Win+/ -> wt.exe spawned"),
-        Err(e) => eprintln!("[twm] spawn wt.exe failed: {e}"),
+        Ok(_) => tlog!("[twm] Win+/ -> wt.exe spawned"),
+        Err(e) => tlog!("[twm] spawn wt.exe failed: {e}"),
     }
 }
 
@@ -770,7 +984,7 @@ unsafe fn install_hotkeys(mhwnd: HWND) {
     ];
     for (id, mods, vk) in regs {
         let ok = RegisterHotKey(Some(mhwnd), id, mods, vk.0 as u32).is_ok();
-        println!("[twm] hotkey id={id} mods={mods:?} vk={vk:?} -> {}", if ok { "OK" } else { "FAILED" });
+        tlog!("[twm] hotkey id={id} mods={mods:?} vk={vk:?} -> {}", if ok { "OK" } else { "FAILED" });
     }
 }
 
@@ -779,13 +993,14 @@ unsafe fn install_hooks() {
         EVENT_OBJECT_SHOW,
         EVENT_OBJECT_DESTROY,
         EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_SYSTEM_MOVESIZESTART,
         EVENT_SYSTEM_MOVESIZEEND,
         EVENT_SYSTEM_FOREGROUND,
     ];
     for ev in events {
         // 0 = WINEVENT_OUTOFCONTEXT（0.101 未导出该常量，用字面值）
         let _hook = SetWinEventHook(ev, ev, None, Some(win_event_cb), 0, 0, 0);
-        println!("[twm] hook {ev:#x} installed");
+        tlog!("[twm] hook {ev:#x} installed");
     }
 }
 
@@ -798,7 +1013,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     })) {
         Ok(v) => v,
         Err(_) => {
-            eprintln!("[twm] PANIC in wnd_proc (msg={msg:#x}) — swallowed, WM survives");
+            tlog!("[twm] PANIC in wnd_proc (msg={msg:#x}) — swallowed, WM survives");
             LRESULT(0)
         }
     }
@@ -811,8 +1026,11 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             LRESULT(0)
         }
         WM_TIMER if wp.0 as i32 == 1 => {
-            // overlay 位置兜底刷新（防漂移）
+            // overlay 位置兜底刷新（防漂移）；预览模式优先，定时器不抢
             with_state(|st| {
+                if st.drag_preview.is_some() {
+                    return;
+                }
                 if st.focus_managed {
                     if let Some(p) = st.last_focus {
                         if st.managed.contains_key(&p) {
@@ -825,6 +1043,27 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
         }
         WM_PAINT if hwnd.0 as isize == OVERLAY_HWND.load(Ordering::Acquire) => {
             unsafe { paint_overlay(hwnd) };
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            // lParam = 鼠标消息；右键弹菜单
+            let m = (lp.0 & 0xFFFF) as u32;
+            if m == WM_RBUTTONUP || m == WM_CONTEXTMENU {
+                let x = (lp.0 & 0xFFFF) as i16 as i32;
+                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                unsafe { show_tray_menu(hwnd, x, y) };
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND if (wp.0 as u32 & 0xFFFF0000) == 0 => {
+            // 托盘菜单命令（低字 = id）
+            match wp.0 as u32 & 0xFFFF {
+                MENU_EXIT => PostQuitMessage(0),
+                MENU_LOG => {
+                    let _ = Command::new("notepad").arg(log_path()).spawn();
+                }
+                _ => {}
+            }
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -858,7 +1097,7 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                         st.intent = Some((m, std::time::Instant::now()));
                         (m, src)
                     };
-                    println!("[twm] Win+/ -> intent monitor #{mi} ({src})");
+                    tlog!("[twm] Win+/ -> intent monitor #{mi} ({src})");
                     spawn_wt();
                 }
                 id => {
@@ -921,7 +1160,7 @@ unsafe fn create_msg_window() -> Option<HWND> {
 }
 
 fn main() {
-    println!("[twm] starting...");
+    tlog!("[twm] starting...");
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -930,16 +1169,17 @@ fn main() {
     let _instance_guard = match TcpListener::bind("127.0.0.1:47654") {
         Ok(l) => l,
         Err(_) => {
-            println!("[twm] already running; exit");
+            tlog!("[twm] already running; exit");
             return;
         }
     };
 
     let Some(mhwnd) = (unsafe { create_msg_window() }) else {
-        eprintln!("[twm] FATAL: message window creation failed");
+        tlog!("[twm] FATAL: message window creation failed");
         return;
     };
     MAIN_HWND.store(mhwnd.0 as isize, Ordering::Release);
+    unsafe { add_tray_icon(mhwnd) };
 
     unsafe {
         install_hooks();
@@ -954,6 +1194,7 @@ fn main() {
             focus_managed: false,
             intent: None,
             drag_rect: None,
+            drag_preview: None,
         });
         build_monitors(st);
         SCAN_LIST.with(|s| s.borrow_mut().clear());
@@ -980,9 +1221,9 @@ fn main() {
         if let Some(ov) = create_overlay() {
             OVERLAY_HWND.store(ov.0 as isize, Ordering::Release);
             let _ = SetTimer(Some(ov), 1, 1000, None);
-            println!("[twm] overlay created {:#X}", ov.0 as isize);
+            tlog!("[twm] overlay created {:#X}", ov.0 as isize);
         } else {
-            eprintln!("[twm] overlay creation FAILED");
+            tlog!("[twm] overlay creation FAILED");
         }
         // 当前前台的被管窗口立即上绿框（overlay 只靠 drain 更新的话，
         // 启动后若无事件会一直不显示——init 必须直接摆一次）
@@ -992,14 +1233,14 @@ fn main() {
             st.focus_managed = true;
             show_focus_overlay(fg_h);
         }
-        println!(
+        tlog!(
             "[twm] init: {} monitor(s), {} managed window(s)",
             st.monitors.len(),
             st.managed.len()
         );
     }
 
-    println!("[twm] ready. Win+/ 新终端 | Alt+方向 移焦 | 拖动重排 | Alt+Shift+Q 退出");
+    tlog!("[twm] ready. Win+/ 新终端 | Alt+方向 移焦 | 拖动重排 | Alt+Shift+Q 退出");
 
     unsafe {
         let mut msg = MSG::default();
@@ -1012,5 +1253,6 @@ fn main() {
             let _ = DispatchMessageW(&msg);
         }
     }
-    println!("[twm] bye.");
+    unsafe { remove_tray_icon() };
+    tlog!("[twm] bye.");
 }
