@@ -86,6 +86,7 @@ struct State {
     monitors: Vec<MonitorState>,
     managed: HashMap<H, usize>, // hwnd -> 屏索引
     last_focus: Option<H>,
+    focus_managed: bool, // 当前前台是否为被管窗口（绿框自愈依据）
     intent: Option<(usize, std::time::Instant)>, // Win+/ 意图屏（3 秒内有效）
 }
 
@@ -100,16 +101,33 @@ thread_local! {
 }
 
 fn with_state(f: impl FnOnce(&mut State)) {
-    if let Ok(mut g) = STATE.lock() {
-        if let Some(st) = g.as_mut() {
-            f(st);
-        }
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(st) = g.as_mut() {
+        f(st);
     }
 }
 
 // ---------------------------------------------------------------- Win32 事件回调
 
 unsafe extern "system" fn win_event_cb(
+    hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    dw_event_thread: u32,
+    dw_ms_time: u32,
+) {
+    // panic 不得穿越 FFI 边界（否则 fastfail abort，整个 WM 猝死）
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        win_event_cb_inner(hook, event, hwnd, id_object, id_child, dw_event_thread, dw_ms_time)
+    }));
+    if r.is_err() {
+        eprintln!("[twm] PANIC in win_event_cb (event={event:#x}) — swallowed, WM survives");
+    }
+}
+
+unsafe extern "system" fn win_event_cb_inner(
     _hook: HWINEVENTHOOK,
     event: u32,
     hwnd: HWND,
@@ -303,10 +321,13 @@ unsafe fn normalize(st: &mut State, mi: usize) {
         // 帧校准：Win11 可见帧内缩于窗口矩形（不可见调整边框 ~7px），矩形相贴时
         // 可见内容之间仍有大缝。把窗口矩形按实际内缩放大，让可见边缘对齐槽位。
         let (dl, dt, dr, db) = frame_insets(h);
-        let tx = r.x - dl;
-        let ty = r.y - dt;
-        let tw = r.w + dl + dr;
-        let th = r.h + dt + db;
+        // 残差补偿：实测 DWM 扩展帧边界比真实可见帧每边大约多 2px（本机/WT），
+        // 向外再补 2px，把可见间隙压到 ~0（目标 0~2px）
+        const EDGE_COMP: i32 = 2;
+        let tx = r.x - dl - EDGE_COMP;
+        let ty = r.y - dt - EDGE_COMP;
+        let tw = r.w + dl + dr + 2 * EDGE_COMP;
+        let th = r.h + dt + db + 2 * EDGE_COMP;
         let cur = window_rect(h);
         if cur.left == tx
             && cur.top == ty
@@ -436,20 +457,23 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
         }
         EVENT_SYSTEM_FOREGROUND => {
             let prev = st.last_focus;
-            if st.managed.contains_key(&h) {
+            let managed_now = st.managed.contains_key(&h);
+            st.focus_managed = managed_now;
+            if managed_now {
                 st.last_focus = Some(h);
-                set_border(h, BORDER_GREEN);
-                if let Some(p) = prev {
-                    if p != h && st.managed.contains_key(&p) {
-                        set_border(p, DWMWA_COLOR_DEFAULT);
-                    }
-                }
-            } else if let Some(p) = prev {
-                // 前台离开了被管窗口：还原其绿框
-                if st.managed.contains_key(&p) {
-                    set_border(p, DWMWA_COLOR_DEFAULT);
+                if let Err(e) = set_border(h, BORDER_GREEN) {
+                    eprintln!("[twm] set_border green {h:#X} failed: {e}");
                 }
             }
+            if let Some(p) = prev {
+                if p != h && st.managed.contains_key(&p) {
+                    let _ = set_border(p, DWMWA_COLOR_DEFAULT);
+                }
+            }
+            println!(
+                "[twm] fg {h:#X} managed={managed_now} prev={}",
+                prev.map(|p| format!("{p:#X}")).unwrap_or_else(|| "-".into())
+            );
         }
         _ => {}
     }
@@ -457,11 +481,11 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
 
 fn drain() {
     let events: Vec<(u32, H)> = {
-        let mut q = QUEUE.lock().unwrap();
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
     PENDING.store(false, Ordering::Release);
-    let mut g = STATE.lock().unwrap();
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(st) = g.as_mut() else { return };
     let mut dirty: Vec<usize> = Vec::new();
     for (ev, h) in events {
@@ -471,6 +495,17 @@ fn drain() {
     dirty.dedup();
     for mi in dirty {
         unsafe { normalize(st, mi) };
+    }
+    // 绿框自愈：WT/DWM 可能在 resize 后擦除边框色；焦点未变则无 FOREGROUND
+    // 事件可依赖，每次 drain 末尾对焦点被管窗补一次绿框（幂等，代价一次 DWM 调用）
+    if st.focus_managed {
+        if let Some(p) = st.last_focus {
+            if st.managed.contains_key(&p) {
+                if let Err(e) = unsafe { set_border(p, BORDER_GREEN) } {
+                    eprintln!("[twm] self-heal border {p:#X} failed: {e}");
+                }
+            }
+        }
     }
 }
 
@@ -511,13 +546,13 @@ unsafe fn build_monitors(st: &mut State) {
 /// DWM 边框色（Win11）。聚焦窗绿框；DWMWA_COLOR_DEFAULT 还原。
 const BORDER_GREEN: u32 = 0x0076E600; // #00e676 -> COLORREF(0x00BBGGRR)
 
-unsafe fn set_border(h: H, color: u32) {
-    let _ = DwmSetWindowAttribute(
+unsafe fn set_border(h: H, color: u32) -> Result<(), windows::core::Error> {
+    DwmSetWindowAttribute(
         hw(h),
         DWMWA_BORDER_COLOR,
         &color as *const u32 as *const std::ffi::c_void,
         std::mem::size_of::<u32>() as u32,
-    );
+    )
 }
 
 unsafe fn set_foreground(target: H) {
@@ -625,6 +660,19 @@ unsafe fn install_hooks() {
 // ---------------------------------------------------------------- 消息窗 / 主循环
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // panic 不得穿越 FFI 边界（同上）
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wnd_proc_inner(hwnd, msg, wp, lp)
+    })) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("[twm] PANIC in wnd_proc (msg={msg:#x}) — swallowed, WM survives");
+            LRESULT(0)
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_APP_TICK => {
             drain();
@@ -743,6 +791,7 @@ fn main() {
             monitors: Vec::new(),
             managed: HashMap::new(),
             last_focus: None,
+            focus_managed: false,
             intent: None,
         });
         build_monitors(st);
@@ -770,7 +819,10 @@ fn main() {
         let fg_h = GetForegroundWindow().0 as isize;
         if st.managed.contains_key(&fg_h) {
             st.last_focus = Some(fg_h);
-            set_border(fg_h, BORDER_GREEN);
+            st.focus_managed = true;
+            if let Err(e) = set_border(fg_h, BORDER_GREEN) {
+                eprintln!("[twm] init set_border failed: {e}");
+            }
         }
         println!(
             "[twm] init: {} monitor(s), {} managed window(s)",
