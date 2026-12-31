@@ -139,6 +139,18 @@ const MENU_EXIT: u32 = 100;
 const MENU_AUTOSTART: u32 = 102;
 const MENU_ADOPT: u32 = 103;
 
+/// 用户焦点记忆（adopt 回退目标）：FOREGROUND 事件里跳过自身/任务栏/桌面后更新
+static LAST_USER_FOCUS: AtomicIsize = AtomicIsize::new(0);
+
+/// adopt/焦点记忆的共同黑名单：twm 自身窗口、任务栏、桌面——这些"前台"
+/// 不代表用户想操作的应用
+fn is_adopt_deny_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "twm_msg_window" | "twm_overlay" | "Shell_TrayWnd" | "Progman" | "WorkerW"
+    )
+}
+
 const HK_WIN_SLASH: i32 = 5;
 const HK_QUIT: i32 = 6;
 
@@ -618,6 +630,13 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             if managed_now {
                 st.last_focus = Some(h);
             }
+            // 用户焦点记忆（adopt 回退用）：跳过自身窗口/任务栏/桌面
+            // （托盘菜单 SetForegroundWindow 与点任务栏都会抢前台，
+            //  不跳过则 adopt 会收编错对象——v1.7.0 实测收编了自己）
+            let cls = class_of(h);
+            if !is_adopt_deny_class(&cls) {
+                LAST_USER_FOCUS.store(h, Ordering::Release);
+            }
             tlog!("[twm] fg {h:#X} managed={managed_now}");
         }
         _ => {}
@@ -985,9 +1004,22 @@ unsafe fn adopt_focused() {
     fn esc(s: &str) -> String {
         s.replace('\\', "\\\\").replace('"', "\\\"")
     }
-    let h = GetForegroundWindow().0 as isize;
+    let mut h = GetForegroundWindow().0 as isize;
+    // 菜单点击瞬间的前台通常不是用户想操作的应用（托盘菜单
+    // SetForegroundWindow / 任务栏抢前台）→ 回退用户焦点记忆
+    if h == 0 || is_adopt_deny_class(&class_of(h)) {
+        let last = LAST_USER_FOCUS.load(Ordering::Acquire);
+        if last != 0 && !is_adopt_deny_class(&class_of(last)) {
+            tlog!("[twm] adopt: 前台非用户窗，回退焦点记忆 {last:#X}");
+            h = last;
+        }
+    }
     if h == 0 {
         tlog!("[twm] adopt: 无焦点窗");
+        return;
+    }
+    if is_adopt_deny_class(&class_of(h)) {
+        tlog!("[twm] adopt: 焦点窗在黑名单（自身/任务栏/桌面），跳过");
         return;
     }
     if GetWindow(hw(h), GW_OWNER).map_or(false, |o| o.0 as isize != 0) {
