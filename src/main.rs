@@ -104,6 +104,7 @@ fn hw(h: H) -> HWND {
 /// v1 白名单：Windows Terminal 窗口类（wt.exe 只是启动器）。配置化是下一版。
 const WT_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
 const VK_LBUTTON_RAW: i32 = 0x01;
+const VK_MENU_RAW: i32 = 0x12; // Alt（PowerToys 式 Alt+drag 用）
 
 const WM_APP_TICK: u32 = 0x8001; // WM_APP + 1
 const WM_TRAY: u32 = 0x8003; // 托盘回调（uCallbackMessage）
@@ -200,7 +201,12 @@ unsafe extern "system" fn win_event_cb_inner(
     if h == OVERLAY_HWND.load(Ordering::Acquire) {
         return;
     }
-    QUEUE.lock().unwrap().push((event, h));
+    enqueue_event(event, h);
+}
+
+/// 入队 + 唤醒消息泵（WinEvent 回调与 Alt+drag 钩子共用）
+unsafe fn enqueue_event(ev: u32, h: H) {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((ev, h));
     if !PENDING.swap(true, Ordering::AcqRel) {
         let m = MAIN_HWND.load(Ordering::Acquire);
         if m != 0 {
@@ -967,6 +973,105 @@ unsafe fn move_focus(st: &mut State, dir: (i32, i32)) {
     }
 }
 
+// ---------------------------------------------------------------- Alt+drag（PowerToys 兼容）
+//
+// PowerToys "Move" 习惯：Alt + 按住窗口任意位置拖动。WH_MOUSE_LL 自接管：
+// Alt+LBUTTONDOWN 落在被管窗 → 吞掉事件（WT 收不到点击：无文本选择、
+// 无标题栏拖拽争抢），按光标 delta 自摆窗口；松手把 MOVESIZEEND 注入
+// 自家事件队列——预览/让位摆位/落点判定/重排全部复用现有管线，
+// 零第二套实现。钩子回调只锁短Mutex+异步 SetWindowPos，不做重活。
+
+static ALTDRAG: Mutex<Option<(H, i32, i32, i32, i32)>> = Mutex::new(None);
+// (hwnd, last_x, last_y, pos_x, pos_y)；pos = 钩子自维护的意图位置——不读回
+// GetWindowRect：async SetWindowPos 有滞后，读回滞后矩形再叠新 delta 会复合
+// 超调（2026-12-31 实测拖过头飞进邻屏被 off-monitor 判定收编）
+
+unsafe fn top_level_under(x: i32, y: i32) -> H {
+    let w = WindowFromPoint(POINT { x, y });
+    if w.0.is_null() {
+        return 0;
+    }
+    GetAncestor(w, GA_ROOT).0 as isize
+}
+
+unsafe fn is_managed_h(h: H) -> bool {
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    st.as_ref().map_or(false, |s| s.managed.contains_key(&h))
+}
+
+unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // nCode = HC_ACTION(0) 才是真实事件；负码/其他码放行
+    if code != 0 {
+        return CallNextHookEx(None, code, wp, lp);
+    }
+    let info = *(lp.0 as *mut MSLLHOOKSTRUCT);
+    let msg = (wp.0 as u32) & 0xFFFF;
+    let mut g = ALTDRAG.lock().unwrap_or_else(|e| e.into_inner());
+    match msg {
+        WM_LBUTTONDOWN => {
+            let alt = (GetAsyncKeyState(VK_MENU_RAW) as u16 & 0x8000) != 0;
+            if alt {
+                let h = top_level_under(info.pt.x, info.pt.y);
+                if h != 0 && is_managed_h(h) {
+                    let mut r = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    let _ = GetWindowRect(hw(h), &mut r);
+                    *g = Some((h, info.pt.x, info.pt.y, r.left, r.top));
+                    enqueue_event(EVENT_SYSTEM_MOVESIZESTART, h); // 进预览模式
+                    return LRESULT(1); // 吞掉：这次点击不给 WT
+                }
+            }
+        }
+        WM_MOUSEMOVE => {
+            if let Some((h, lx, ly, px, py)) = g.as_mut() {
+                let dx = info.pt.x - *lx;
+                let dy = info.pt.y - *ly;
+                if dx != 0 || dy != 0 {
+                    *lx = info.pt.x;
+                    *ly = info.pt.y;
+                    *px += dx;
+                    *py += dy;
+                    let _ = SetWindowPos(
+                        hw(*h),
+                        None,
+                        *px,
+                        *py,
+                        0,
+                        0,
+                        SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE,
+                    );
+                }
+                return LRESULT(1); // 拖拽中的移动吞掉
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some((h, _, _, _, _)) = g.take() {
+                enqueue_event(EVENT_SYSTEM_MOVESIZEEND, h); // 落点判定走现有管线
+                return LRESULT(1);
+            }
+        }
+        _ => {}
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+unsafe fn install_mouse_hook() {
+    let Ok(hm) = GetModuleHandleW(PCWSTR::null()) else {
+        tlog!("[twm] mouse ll hook FAILED: no module handle");
+        return;
+    };
+    match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_ll_cb), Some(HINSTANCE(hm.0)), 0) {
+        Ok(_hh) => {
+            tlog!("[twm] mouse ll hook installed (Alt+drag)");
+        }
+        Err(e) => tlog!("[twm] mouse ll hook FAILED: {e}"),
+    }
+}
+
 // ---------------------------------------------------------------- 热键 / 新终端
 
 unsafe fn spawn_wt() {
@@ -1186,6 +1291,7 @@ fn main() {
 
     unsafe {
         install_hooks();
+        install_mouse_hook();
         install_hotkeys(mhwnd);
 
         // 状态初始化：屏幕列表 + 初始扫描（按空间序登记既有窗口）
