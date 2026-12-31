@@ -616,10 +616,15 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             // 被管窗开始拖/缩 → 进预览模式（overlay 切高亮落点分区）
             if st.managed.contains_key(&h) {
                 st.drag_preview = Some(h);
+                // 预览跟踪定时器：WT 自定义标题栏拖拽不产生 LOCATIONCHANGE
+                // WinEvent（实测拖全程零事件），预览刷新靠 100ms 定时器主动
+                // 重算（2026-12-31 用户实测 F1 绿罩不跟手根因）
+                SetTimer(Some(hw(MAIN_HWND.load(Ordering::Acquire))), 2, 100, None);
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             st.drag_preview = None; // 先退预览，再判落点
+            KillTimer(Some(hw(MAIN_HWND.load(Ordering::Acquire))), 2);
             if let Some(&mi) = st.managed.get(&h) {
                 handle_drag_end(st, h, mi, dirty);
             } else {
@@ -1079,8 +1084,12 @@ unsafe fn install_hooks() {
     ];
     for ev in events {
         // 0 = WINEVENT_OUTOFCONTEXT（0.101 未导出该常量，用字面值）
-        let _hook = SetWinEventHook(ev, ev, None, Some(win_event_cb), 0, 0, 0);
-        tlog!("[ttwm] hook {ev:#x} installed");
+        let hook = SetWinEventHook(ev, ev, None, Some(win_event_cb), 0, 0, 0);
+        if (hook.0 as isize) != 0 {
+            tlog!("[ttwm] hook {ev:#x} installed");
+        } else {
+            tlog!("[ttwm] hook {ev:#x} FAILED");
+        }
     }
 }
 
@@ -1119,6 +1128,17 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                     }
                 }
             });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 as i32 == 2 => {
+            // 拖动预览跟踪：WT 标题栏拖拽全程无 LOCATIONCHANGE WinEvent（实测），
+            // 100ms 主动重算最近分区让绿罩跟手；预览已结束则自杀（兜底 DESTROY 路径）
+            drain();
+            let mut active = false;
+            with_state(|st| active = st.drag_preview.is_some());
+            if !active {
+                KillTimer(Some(hwnd), 2);
+            }
             LRESULT(0)
         }
         WM_PAINT if hwnd.0 as isize == OVERLAY_HWND.load(Ordering::Acquire) => {
