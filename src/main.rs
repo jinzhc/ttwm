@@ -13,7 +13,9 @@
 //!
 //! v1 边界（规格见 AGENTS.md）：
 //!   - 白名单暂硬编码 WT 类名（配置化是下一版）
-//!   - 热键：Win+/ 新终端、Alt+方向 移焦、Alt+Shift+Q 退出；注册失败仅记日志（无 LL 兜底）
+//!   - 热键：Win+/ 新终端、Alt+Shift+Q 退出；注册失败仅记日志（无 LL 兜底）。
+//!     Alt+方向移焦热键 v1.5.5 删除：RegisterHotKey 全局生效会吞掉资源管理器等
+//!     应用的 Alt+Up/Left/Right 快捷键（用户实测踩坑）；移焦=鼠标点击
 //!   - 最小化/最大化 = 槽位保留（跳过摆位，还原自动回槽）；创建即最大化 = 自动还原入局
 //!   - 跨屏拖动 = 用户主动离场（移出布局，落点浮动）
 //!   - 单实例 = TCP 端口守卫（静默退出第二个实例）
@@ -53,12 +55,11 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, VK_DOWN, VK_LEFT, VK_OEM_2, VK_Q,
-    VK_RIGHT, VK_UP,
+    MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, VK_OEM_2, VK_Q,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -121,10 +122,6 @@ const MENU_LOG: u32 = 101;
 const MENU_EXIT: u32 = 100;
 const MENU_AUTOSTART: u32 = 102;
 
-const HK_LEFT: i32 = 1;
-const HK_RIGHT: i32 = 2;
-const HK_UP: i32 = 3;
-const HK_DOWN: i32 = 4;
 const HK_WIN_SLASH: i32 = 5;
 const HK_QUIT: i32 = 6;
 
@@ -989,70 +986,6 @@ unsafe fn autostart_set(on: bool) -> bool {
     ok
 }
 
-unsafe fn set_foreground(target: H) {
-    let fg = GetForegroundWindow();
-    let mut pid = 0u32;
-    let fg_tid = GetWindowThreadProcessId(fg, Some(&mut pid));
-    let our_tid = GetCurrentThreadId();
-    if pid != 0 {
-        let _ = AllowSetForegroundWindow(pid);
-    }
-    let attached = fg_tid != our_tid && AttachThreadInput(our_tid, fg_tid, true).as_bool();
-    let _ = SetForegroundWindow(hw(target));
-    if attached {
-        let _ = AttachThreadInput(our_tid, fg_tid, false);
-    }
-}
-
-unsafe fn move_focus(st: &mut State, dir: (i32, i32)) {
-    if st.monitors.is_empty() {
-        return;
-    }
-    let fg_h = GetForegroundWindow().0 as isize;
-    let mi = st
-        .last_focus
-        .and_then(|h| st.managed.get(&h).copied())
-        .or_else(|| st.managed.get(&fg_h).copied())
-        .unwrap_or(0)
-        .min(st.monitors.len() - 1);
-    let order = st.monitors[mi].order.clone();
-    if order.is_empty() {
-        return;
-    }
-    let visible = |h: &H| IsWindowVisible(hw(*h)).as_bool() && !IsIconic(hw(*h)).as_bool();
-    let origin = order
-        .iter()
-        .copied()
-        .find(|h| Some(*h) == st.last_focus && visible(&h))
-        .or_else(|| order.iter().copied().find(|h| visible(h)))
-        .unwrap_or(order[0]);
-    let oc = window_center(origin);
-    let (dirx, diry) = dir;
-    let mut best: Option<(H, i64)> = None;
-    for &h in &order {
-        if h == origin || !visible(&h) {
-            continue;
-        }
-        let c = window_center(h);
-        let dx = c.x - oc.x;
-        let dy = c.y - oc.y;
-        let pri = dx * dirx + dy * diry;
-        if pri <= 0 {
-            continue;
-        }
-        let perp = if diry == 0 { dy.abs() } else { dx.abs() };
-        let score = pri as i64 + 2 * perp as i64;
-        if best.map_or(true, |(_, b)| score < b) {
-            best = Some((h, score));
-        }
-    }
-    if let Some((target, _)) = best {
-        set_foreground(target);
-        tlog!("[twm] focus -> {target:#X} '{}'", win_title(target));
-    }
-}
-
-
 // ---------------------------------------------------------------- 热键 / 新终端
 
 unsafe fn spawn_wt() {
@@ -1064,10 +997,6 @@ unsafe fn spawn_wt() {
 
 unsafe fn install_hotkeys(mhwnd: HWND) {
     let regs = [
-        (HK_LEFT, MOD_ALT | MOD_NOREPEAT, VK_LEFT),
-        (HK_RIGHT, MOD_ALT | MOD_NOREPEAT, VK_RIGHT),
-        (HK_UP, MOD_ALT | MOD_NOREPEAT, VK_UP),
-        (HK_DOWN, MOD_ALT | MOD_NOREPEAT, VK_DOWN),
         (HK_WIN_SLASH, MOD_WIN | MOD_NOREPEAT, VK_OEM_2),
         (HK_QUIT, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_Q),
     ];
@@ -1196,18 +1125,7 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                     tlog!("[twm] Win+/ -> intent monitor #{mi} ({src})");
                     spawn_wt();
                 }
-                id => {
-                    let dir = match id {
-                        HK_LEFT => (-1i32, 0),
-                        HK_RIGHT => (1, 0),
-                        HK_UP => (0, -1),
-                        HK_DOWN => (0, 1),
-                        _ => (0, 0),
-                    };
-                    if dir != (0, 0) {
-                        with_state(|st| move_focus(st, dir));
-                    }
-                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1336,7 +1254,7 @@ fn main() {
         );
     }
 
-    tlog!("[twm] ready. Win+/ 新终端 | Alt+方向 移焦 | 拖动重排 | Alt+Shift+Q 退出");
+    tlog!("[twm] ready. Win+/ 新终端 | 点击窗口移焦 | 拖动重排 | 托盘右键菜单 | Alt+Shift+Q 退出");
 
     unsafe {
         let mut msg = MSG::default();
