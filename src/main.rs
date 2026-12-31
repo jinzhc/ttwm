@@ -632,7 +632,18 @@ fn drain() {
             }
         }
     } else {
-        unsafe { hide_overlay() };
+        // 自愈：FOREGROUND 事件可能先于 SHOW/manage 到达（事件顺序竞态，
+        // Win+/ 新终端实测：fg managed=false 在 manage 之前），focus_managed
+        // 滞后且无后续 fg 事件纠正 → 前台被管窗没绿环。drain 尾直接核对
+        // 当前前台（2026-12-31 用户报：新终端聚焦但 border 不绿）
+        let fg = unsafe { GetForegroundWindow().0 as isize };
+        if fg != 0 && st.managed.contains_key(&fg) {
+            st.focus_managed = true;
+            st.last_focus = Some(fg);
+            unsafe { show_focus_overlay(fg) };
+        } else {
+            unsafe { hide_overlay() };
+        }
     }
 }
 
