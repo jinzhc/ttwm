@@ -7,6 +7,10 @@
 //!     → WM_APP_TICK 时 drain：更新状态（排名序/被管集）→ normalize 脏屏
 //!   normalize：排名 → slots → to_pixels → 幂等跳过未变 → 异步 SetWindowPos
 //!
+//! v1.1 (2026-12-31)：聚焦窗绿框（DWMWA_BORDER_COLOR）；帧校准消隙（窗口矩形按
+//! DWMWA_EXTENDED_FRAME_BOUNDS 内缩展开，可见间隙归零）；Win+/ 意图屏（3 秒内
+//! 入局的新窗强制归意图屏，解决"开在哪块屏"）。
+//!
 //! v1 边界（规格见 AGENTS.md）：
 //!   - 白名单暂硬编码 WT 类名（配置化是下一版）
 //!   - 热键：Win+/ 新终端、Alt+方向 移焦、Alt+Shift+Q 退出；注册失败仅记日志（无 LL 兜底）
@@ -24,6 +28,10 @@ use std::sync::Mutex;
 
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT,
+    DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HBRUSH, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
@@ -76,8 +84,9 @@ struct MonitorState {
 
 struct State {
     monitors: Vec<MonitorState>,
-    managed: HashMap<H, usize>,   // hwnd -> 屏索引
+    managed: HashMap<H, usize>, // hwnd -> 屏索引
     last_focus: Option<H>,
+    intent: Option<(usize, std::time::Instant)>, // Win+/ 意图屏（3 秒内有效）
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -180,6 +189,34 @@ unsafe fn window_center(h: H) -> POINT {
     }
 }
 
+/// 逐窗不可见边框内缩 (l, t, r, b) = 窗口矩形 - DWM 扩展帧边界。
+/// 失败或异常时返回全零（退化为不校准）。
+unsafe fn frame_insets(h: H) -> (i32, i32, i32, i32) {
+    let win = window_rect(h);
+    let mut ext = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let ok = DwmGetWindowAttribute(
+        hw(h),
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut ext as *mut RECT as *mut std::ffi::c_void,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok();
+    if !ok || ext.right <= ext.left || ext.bottom <= ext.top {
+        return (0, 0, 0, 0);
+    }
+    (
+        ext.left - win.left,
+        ext.top - win.top,
+        win.right - ext.right,
+        win.bottom - ext.bottom,
+    )
+}
+
 unsafe fn win_title(h: H) -> String {
     let mut buf = [0u16; 128];
     let n = GetWindowTextW(hw(h), &mut buf);
@@ -263,11 +300,18 @@ unsafe fn normalize(st: &mut State, mi: usize) {
             continue; // 槽位保留：不摆 iconic/zoomed/不可见窗口
         }
         let r = rects[i];
+        // 帧校准：Win11 可见帧内缩于窗口矩形（不可见调整边框 ~7px），矩形相贴时
+        // 可见内容之间仍有大缝。把窗口矩形按实际内缩放大，让可见边缘对齐槽位。
+        let (dl, dt, dr, db) = frame_insets(h);
+        let tx = r.x - dl;
+        let ty = r.y - dt;
+        let tw = r.w + dl + dr;
+        let th = r.h + dt + db;
         let cur = window_rect(h);
-        if cur.left == r.x
-            && cur.top == r.y
-            && (cur.right - cur.left) == r.w
-            && (cur.bottom - cur.top) == r.h
+        if cur.left == tx
+            && cur.top == ty
+            && (cur.right - cur.left) == tw
+            && (cur.bottom - cur.top) == th
         {
             continue; // 实际已在位
         }
@@ -277,10 +321,10 @@ unsafe fn normalize(st: &mut State, mi: usize) {
         if let Err(e) = SetWindowPos(
             hwnd,
             None,
-            r.x,
-            r.y,
-            r.w,
-            r.h,
+            tx,
+            ty,
+            tw,
+            th,
             SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE,
         ) {
             eprintln!("[twm] SetWindowPos {h:#X} failed: {e}");
@@ -298,7 +342,11 @@ fn normalize_all(st: &mut State) {
 // ---------------------------------------------------------------- 事件处理
 
 unsafe fn manage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
-    let mi = monitor_index_of(st, h);
+    // Win+/ 意图屏：3 秒内入局的新窗强制归意图屏（其余按中心判屏）
+    let mi = match st.intent.take() {
+        Some((imi, t)) if t.elapsed() < std::time::Duration::from_secs(3) => imi,
+        _ => monitor_index_of(st, h),
+    };
     st.monitors[mi].order.push(h);
     st.managed.insert(h, mi);
     dirty.push(mi);
@@ -387,8 +435,20 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             }
         }
         EVENT_SYSTEM_FOREGROUND => {
+            let prev = st.last_focus;
             if st.managed.contains_key(&h) {
                 st.last_focus = Some(h);
+                set_border(h, BORDER_GREEN);
+                if let Some(p) = prev {
+                    if p != h && st.managed.contains_key(&p) {
+                        set_border(p, DWMWA_COLOR_DEFAULT);
+                    }
+                }
+            } else if let Some(p) = prev {
+                // 前台离开了被管窗口：还原其绿框
+                if st.managed.contains_key(&p) {
+                    set_border(p, DWMWA_COLOR_DEFAULT);
+                }
             }
         }
         _ => {}
@@ -447,6 +507,18 @@ unsafe fn build_monitors(st: &mut State) {
 }
 
 // ---------------------------------------------------------------- 焦点移动
+
+/// DWM 边框色（Win11）。聚焦窗绿框；DWMWA_COLOR_DEFAULT 还原。
+const BORDER_GREEN: u32 = 0x0076E600; // #00e676 -> COLORREF(0x00BBGGRR)
+
+unsafe fn set_border(h: H, color: u32) {
+    let _ = DwmSetWindowAttribute(
+        hw(h),
+        DWMWA_BORDER_COLOR,
+        &color as *const u32 as *const std::ffi::c_void,
+        std::mem::size_of::<u32>() as u32,
+    );
+}
 
 unsafe fn set_foreground(target: H) {
     let fg = GetForegroundWindow();
@@ -561,7 +633,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_HOTKEY => {
             match wp.0 as i32 {
                 HK_QUIT => PostQuitMessage(0),
-                HK_WIN_SLASH => spawn_wt(),
+                HK_WIN_SLASH => {
+                    // 意图屏：前台窗口所在屏（兜底：最后聚焦的被管窗所在屏）
+                    let mi = {
+                        let mut g = STATE.lock().unwrap();
+                        let st = g.as_mut().unwrap();
+                        let fg_h = GetForegroundWindow().0 as isize;
+                        let m = if fg_h != 0 {
+                            let c = window_center(fg_h);
+                            monitor_index_of_point(st, c)
+                        } else {
+                            st.last_focus
+                                .and_then(|h| st.managed.get(&h).copied())
+                                .unwrap_or(0)
+                        };
+                        st.intent = Some((m, std::time::Instant::now()));
+                        m
+                    };
+                    println!("[twm] Win+/ -> intent monitor #{mi}");
+                    spawn_wt();
+                }
                 id => {
                     let dir = match id {
                         HK_LEFT => (-1i32, 0),
@@ -652,6 +743,7 @@ fn main() {
             monitors: Vec::new(),
             managed: HashMap::new(),
             last_focus: None,
+            intent: None,
         });
         build_monitors(st);
         SCAN_LIST.with(|s| s.borrow_mut().clear());
@@ -673,6 +765,12 @@ fn main() {
         dirty.dedup();
         for mi in dirty {
             normalize(st, mi);
+        }
+        // v1.1：当前前台的被管窗口立即上绿框
+        let fg_h = GetForegroundWindow().0 as isize;
+        if st.managed.contains_key(&fg_h) {
+            st.last_focus = Some(fg_h);
+            set_border(fg_h, BORDER_GREEN);
         }
         println!(
             "[twm] init: {} monitor(s), {} managed window(s)",
