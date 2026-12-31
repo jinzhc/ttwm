@@ -1065,12 +1065,14 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             LRESULT(0)
         }
         WM_TRAY => {
-            // lParam = 鼠标消息；右键弹菜单
+            // lParam 低字 = 鼠标消息；坐标不拆 lParam（打包语义不可靠，
+            // 拆出来菜单会飞——2026-12-31 用户实测）。回调时 GetCursorPos
+            // = 鼠标当前屏幕位置，标准做法。
             let m = (lp.0 & 0xFFFF) as u32;
             if m == WM_RBUTTONUP || m == WM_CONTEXTMENU {
-                let x = (lp.0 & 0xFFFF) as i16 as i32;
-                let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-                unsafe { show_tray_menu(hwnd, x, y) };
+                let mut pt = POINT { x: 0, y: 0 };
+                let _ = GetCursorPos(&mut pt);
+                unsafe { show_tray_menu(hwnd, pt.x, pt.y) };
             }
             LRESULT(0)
         }
