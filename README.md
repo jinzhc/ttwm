@@ -59,6 +59,37 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
 不知道某个 app 的进程名/类名？仓库 `tools/probe-windows.ps1`（**开发自测脚本，
 不随分发**）开着目标 app 跑一下，dump 全部顶层窗的 class + 进程名。
 
+## 如何将自定义 app 纳入平铺 scope
+
+1. **拿准确名字**（开着目标 app 跑）：
+   ```powershell
+   pwsh -File tools\probe-windows.ps1   # dump 全部顶层窗的 class + 进程名 + 矩形
+   ```
+   找到目标窗那行，记下 `process=`（进程映像 basename）与 `class=`（窗口类名）。
+   任务管理器"详细信息"页也能看进程名；类名以 probe 输出为准。
+2. **编辑 `~/.twm/config.toml`**，加一条：
+   ```toml
+   [[window]]
+   name = "My App"          # 仅日志/可读性用
+   process = "myapp.exe"    # 进程映像 basename：大小写不敏感、与安装路径无关
+   class = "MyWindowClass"  # 可选；建议填——见下"精度"
+   ```
+3. **重启 twm**（配置启动时加载，改完必须重启；托盘退出再起或 Alt+Shift+Q）。
+4. **验证**：启动该 app → 窗应自动入局平铺；日志（`%LOCALAPPDATA%\twm\twm.log`）
+   出现 `manage 0x... '标题' (monitor #N)` 即收编成功。没平铺 → 回第 1 步核对
+   进程名是否写错（basename 必须完全一致，含 `.exe`）。
+
+匹配规则（与默认条目一致）：
+
+- 条目内 `class` 与 `process` **同时存在取交集（AND）**；只其一则单键匹配；
+  条目间取并集；全部大小写不敏感。
+- **精度建议**：同进程可能有辅助顶层窗（XAML island、隐藏工具窗）——填上
+  `class` 做 AND 可避免把它们误收编占槽（v1.6 教训：OR 语义曾把 WT 的
+  XAML island 收编，薄条占槽挤走真窗）。
+- `process` 只写 basename（不带路径）→ Store 版/便携版/任意安装目录都命中。
+- 跑在终端里的 TUI app 无需单独配置：随终端窗平铺自动覆盖。
+- app 改名/更新映像名后需同步改配置（basename 完全匹配）。
+
 ## 日志与取证
 
 - 日志：`%LOCALAPPDATA%\twm\twm.log`（每会话截断；托盘"打开日志"直取）。
