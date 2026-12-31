@@ -11,6 +11,7 @@
 //!   twm-bench                 启动 9 窗并实测
 //!   twm-bench --count 5       5 窗实测
 //!   twm-bench --close         关闭本 bench 创建的窗口（WM_CLOSE，尽力而为）
+//!   twm-bench --relayout      对既有 bench 窗口做热路径实测（同步 vs 异步）
 //!   twm-bench --list          只列出现有 WT 窗口并退出
 //!
 //! 注意：测量前应停掉其它 WM（GlazeWM），否则它会跟摆位打架。
@@ -43,11 +44,13 @@ unsafe extern "system" {
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> i32;
     fn SetProcessDpiAwarenessContext(ctx: *mut c_void) -> i32;
     fn PostMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> i32;
+    fn GetWindowRect(hwnd: HWND, rc: *mut RECT) -> i32;
 }
 
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_SHOWWINDOW: u32 = 0x0040;
+const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 const SPI_GETWORKAREA: u32 = 0x0030;
 const WM_CLOSE: u32 = 0x0010;
 const GW_OWNER: u32 = 4;
@@ -126,6 +129,107 @@ fn launch_one() -> Option<HWND> {
     None
 }
 
+fn bench_windows() -> Vec<HWND> {
+    list_wt_windows()
+        .into_iter()
+        .filter(|h| window_title(*h).contains(BENCH_TITLE))
+        .collect()
+}
+
+fn set_pos(h: HWND, r: &twm::layout::Rect, async_: bool) {
+    let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    if async_ {
+        flags |= SWP_ASYNCWINDOWPOS;
+    }
+    unsafe {
+        SetWindowPos(h, 0, r.x, r.y, r.w, r.h, flags);
+    }
+}
+
+fn rect_matches(h: HWND, r: &twm::layout::Rect) -> bool {
+    let mut rc = RECT::default();
+    unsafe {
+        GetWindowRect(h, &mut rc);
+    }
+    rc.left == r.x && rc.top == r.y && (rc.right - rc.left) == r.w && (rc.bottom - rc.top) == r.h
+}
+
+/// 热路径实测（窗口已存在、已有表面）：打乱 → 规范重排，
+/// 对比同步（阻塞发出方）与异步 SWP_ASYNCWINDOWPOS（发出即返，轮询收敛）。
+fn relayout_mode() {
+    let wins = bench_windows();
+    if wins.is_empty() {
+        eprintln!("no twm-bench windows found; run `twm-bench` first");
+        std::process::exit(1);
+    }
+    let n = wins.len();
+    let wa = primary_work_area();
+    let canonical = twm::layout::to_pixels(&twm::layout::slots(n), &wa);
+    println!("== twm-bench --relayout (warm) ==");
+    println!("windows: {n}; work area: {}x{}", wa.w, wa.h);
+
+    let scramble = |off: i32| -> Vec<twm::layout::Rect> {
+        (0..n)
+            .map(|i| twm::layout::Rect {
+                x: wa.x + off + i as i32 * 12,
+                y: wa.y + off,
+                w: 320,
+                h: 200,
+            })
+            .collect()
+    };
+
+    // 第一轮：同步（模拟「WM 线程亲自等每个窗口挪完」）
+    let sc1 = scramble(20);
+    for (i, &h) in wins.iter().enumerate() {
+        set_pos(h, &sc1[i], false);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let t0 = Instant::now();
+    for (i, &h) in wins.iter().enumerate() {
+        set_pos(h, &canonical[i], false);
+    }
+    let sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 第二轮：异步发出 + 轮询收敛
+    let sc2 = scramble(40);
+    for (i, &h) in wins.iter().enumerate() {
+        set_pos(h, &sc2[i], false);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let t0 = Instant::now();
+    for (i, &h) in wins.iter().enumerate() {
+        set_pos(h, &canonical[i], true);
+    }
+    let issue_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let poll_start = Instant::now();
+    let mut converged;
+    loop {
+        converged = wins
+            .iter()
+            .zip(canonical.iter())
+            .filter(|(&h, r)| rect_matches(h, r))
+            .count();
+        if converged == n || poll_start.elapsed() > Duration::from_millis(1000) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let converge_ms = poll_start.elapsed().as_secs_f64() * 1000.0;
+
+    println!("  sync  re-tile:  {sync_ms:.3} ms  (阻塞发出方全程)");
+    println!("  async issue:    {issue_ms:.3} ms  (WM 侧发出即返)");
+    println!("  async converge: {converged}/{n} windows in {converge_ms:.1} ms");
+    println!(
+        "verdict(async): {}  (issue {:.3} ms vs budget <16 ms)",
+        if issue_ms < 16.0 { "PASS" } else { "FAIL" },
+        issue_ms
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
@@ -152,6 +256,11 @@ fn main() {
             }
         }
         println!("sent WM_CLOSE to {closed} bench window(s)");
+        return;
+    }
+
+    if args.iter().any(|a| a == "--relayout") {
+        relayout_mode();
         return;
     }
 

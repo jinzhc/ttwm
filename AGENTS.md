@@ -153,8 +153,10 @@ n=6: 3×2        n=7: 3+3+1         n=9: 3×3
 - **键盘吞没保证**：见「交互需求 2」。
 - **优雅退出**：还原所有被管窗口（落回网格或释放为浮动），绝不留隐藏窗口。
 - **性能预算**：布局计算 <1ms；9 窗一次重排的应用 <16ms。已知风险：跨进程
-  SetWindowPos 可能被繁忙窗口线程阻塞——终端 UI 线程通常灵敏；实测超标再上
-  「分批/优先级」兜底。
+  SetWindowPos 可能被繁忙窗口线程阻塞。**2026-12-31 twm-bench 实测**：布局
+  计算 0.002ms；同步摆位 9 窗冷 ~92-138ms / 热 ~21ms（首窗背 WT 创建积压
+  65-110ms）；**SWP_ASYNCWINDOWPOS 异步：发出 0.84ms、9/9 窗收敛 15.5ms
+  （≈一帧）**——达标路径 = 异步发出（WM 线程零阻塞），批量收敛反而快于同步。
 
 ## 参考与踩坑（选型调研，作设计输入）
 
@@ -170,3 +172,12 @@ n=6: 3×2        n=7: 3+3+1         n=9: 3×3
 - **Whim / Workspacer / bug.n / dwm-win32**：或复杂或停更或无多屏。
 - **EDR 事件**（2026-12-30）：base64 编码 PowerShell 的一键部署被 EDR 判为
   木马删除 → 部署一律纯文本；自启走托盘方式（schtasks 非提权被拒）。
+- **工具链坑**（2026-12-31 实测）：rustup GNU minimal 不自带 PATH 上的
+  dlltool；把 self-contained 目录加进 PATH 后，windows-rs 0.101（raw-dylib
+  链接）的 release 构建仍报 rustc 调 dlltool `CreateProcess` 失败——而 dlltool
+  直接运行正常，疑为 EDR 拦截该 spawn 链。GNU+windows-rs 暂受阻；WM 里程碑
+  三选一：MSVC 路线（需 VS Build Tools，toolchain 已装）/ 纯原生 FFI（bench
+  已验证可行、零依赖）/ 再战 GNU。
+- **GlazeWM 提权进程**：本机主进程以高完整性级别运行，`taskkill /F` 被拒
+  （Access denied）；优雅退出用 `glazewm.exe command wm-exit`（IPC 不受
+  完整性级别影响）。迁移/重启 GlazeWM 时记得到这一点。
