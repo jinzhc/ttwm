@@ -36,9 +36,10 @@ TWM 把它们整齐排布，一眼可监可控。**终端即 agent 本身**：�
    - 动态：关闭 = 除名，其余按创建顺序重排归位，**不留洞**；
      位置 = 存活集合中的排名，不是绝对创建序号；
    - 每屏独立计算，WM 永不跨屏搬窗。
-3. **性能红线**：
-   - 窗口重排**肉眼不可见闪烁**（脚本路线抛弃它的直接原因）；
-   - 改变平铺布局的目标耗时 **<16ms**（一帧内），从窗口事件到摆位应用；
+3. **性能红线**（2026-12-31 按 bench 实测精确化）：
+   - 窗口重排**肉眼不可见闪烁**（脚本路线抛弃它的直接原因；bench 复核：肉眼 pass）；
+   - 改变平铺布局：**WM 侧发出 <16ms**（SWP_ASYNCWINDOWPOS 保证，9 窗实测
+     0.84ms）；**视觉收敛 ≤2 帧**（实测 15.5ms ≈ 1 帧）；
    - 空闲 CPU 近 0，常驻内存几十 MB 量级。
 4. **稳定、不吞窗口**：不隐藏/cloak/丢失被管窗口；退出或崩溃时窗口必须还原到
    可用状态，不得留下「看不见的僵尸窗口」。
@@ -139,6 +140,10 @@ n=6: 3×2        n=7: 3+3+1         n=9: 3×3
   <16ms 预算可预测；WinEvent 回调与键盘钩子运行在每个前台进程的上下文里，
   内存安全直接关系「会不会冻结整个桌面」；windows-rs 绑定成熟。
   （C++ 控制更细但坑多；Go 写得快但 GC+较大二进制——均不如 Rust 贴合定位。）
+- **链接路线：MSVC + windows-rs**（2026-12-31 拍板）：rustup
+  `stable-x86_64-pc-windows-msvc`（已装）+ VS Build Tools 2022（C++ 工作负载）。
+  GNU+windows-rs 0.101 因 dlltool spawn 问题受阻（见「踩坑」）；纯原生 FFI
+  为零依赖备选（bench 已验证该模式）。
 - **事件驱动，零轮询**：SetWinEventHook（CREATE/SHOW/HIDE/REORDER/FOCUS 等）
   + 消息泵。
 - **布局引擎 = 纯函数**：(存活集, 创建序, 工作区) → 槽位矩形；不依赖 Win32，
@@ -175,9 +180,8 @@ n=6: 3×2        n=7: 3+3+1         n=9: 3×3
 - **工具链坑**（2026-12-31 实测）：rustup GNU minimal 不自带 PATH 上的
   dlltool；把 self-contained 目录加进 PATH 后，windows-rs 0.101（raw-dylib
   链接）的 release 构建仍报 rustc 调 dlltool `CreateProcess` 失败——而 dlltool
-  直接运行正常，疑为 EDR 拦截该 spawn 链。GNU+windows-rs 暂受阻；WM 里程碑
-  三选一：MSVC 路线（需 VS Build Tools，toolchain 已装）/ 纯原生 FFI（bench
-  已验证可行、零依赖）/ 再战 GNU。
+  直接运行正常，疑为 EDR 拦截该 spawn 链。GNU+windows-rs 暂受阻；
+  → 已拍板 MSVC 路线（见「自研技术方向」），纯原生 FFI 为零依赖备选。
 - **GlazeWM 提权进程**：本机主进程以高完整性级别运行，`taskkill /F` 被拒
   （Access denied）；优雅退出用 `glazewm.exe command wm-exit`（IPC 不受
   完整性级别影响）。迁移/重启 GlazeWM 时记得到这一点。
