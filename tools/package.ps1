@@ -1,0 +1,35 @@
+# tools/package.ps1 — 分发产包（用户定原则：exe + README + CONFIG.EXAMPLE + SHA）
+#
+# 用法：pwsh -File tools/package.ps1 -Version 1.8.1
+# 产物：dist/twm.exe / README.md / CONFIG.EXAMPLE.TOML / SHA256SUMS.txt +
+#       dist/twm-v<Version>.zip（dist/ 不入库）。
+# CONFIG.EXAMPLE 由 twm 自身 --dump-default-config 生成（防与代码默认值漂移）。
+# 注意：运行中的 twm 会锁 exe → 打包前先停 twm。
+
+param([Parameter(Mandatory = $true)][string]$Version)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot -Parent
+$dist = Join-Path $repo 'dist'
+New-Item -ItemType Directory -Path $dist -Force | Out-Null
+
+& cargo build --release --bin twm
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+
+$exe = Join-Path $repo 'target\release\twm.exe'
+Copy-Item $exe (Join-Path $dist 'twm.exe') -Force
+Copy-Item (Join-Path $repo 'README.md') (Join-Path $dist 'README.md') -Force
+# CONFIG.EXAMPLE 由 twm 自身生成；windows-subsystem exe 用 `&` 调用不等待
+# （GUI 进程立即返回→竞态），必须 Start-Process -Wait
+$cfgOut = Join-Path $dist 'CONFIG.EXAMPLE.TOML'
+Start-Process -FilePath (Join-Path $dist 'twm.exe') -ArgumentList '--dump-default-config', $cfgOut -Wait -NoNewWindow
+if (-not (Test-Path $cfgOut)) { throw "dump default config failed" }
+
+$hash = (Get-FileHash (Join-Path $dist 'twm.exe') -Algorithm SHA256).Hash.ToLower()
+Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value "$hash  twm.exe" -Encoding ascii
+
+$zip = Join-Path $dist "twm-v$Version.zip"
+if (Test-Path $zip) { Remove-Item $zip }
+Compress-Archive -Path (Join-Path $dist 'twm.exe'), (Join-Path $dist 'README.md'), (Join-Path $dist 'CONFIG.EXAMPLE.TOML'), (Join-Path $dist 'SHA256SUMS.txt') -DestinationPath $zip
+
+Get-ChildItem $dist | ForEach-Object { "{0,-24} {1,8:N1} KB" -f $_.Name, ($_.Length / 1KB) }
+"package: $zip"

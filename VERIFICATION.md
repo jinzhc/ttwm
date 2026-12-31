@@ -66,7 +66,7 @@ twm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\twm\twm.log`。
 
 | # | 项 | 方法 | 通过标准 |
 |---|---|------|---------|
-| G1 | 分发物清单 | 检查打包内容 | **仅 twm.exe 单文件**（用户定原则）；README/pdb/tools 均不随包 |
+| G1 | 分发物清单 | tools/package.ps1 产物检查 | twm.exe + README.md + CONFIG.EXAMPLE.TOML + SHA256SUMS.txt（用户定原则）；tools/ 与 dist/ 不入库 |
 
 ## 报告模板
 

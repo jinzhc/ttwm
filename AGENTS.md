@@ -53,8 +53,12 @@ TWM 把它们整齐排布，一眼可监可控。**终端即 agent 本身**：�
 8. **开机自启**（v1.5.4）：托盘右键菜单"开机自启"勾选项 = HKCU 的
    `...\CurrentVersion\Run` 值 `twm`（带引号 exe 路径）；per-user、免管理员
    （任务计划程序路线非提权被拒，见上）；勾选状态每次开菜单现查。
-9. **分发原则**（用户定 2026-12-31）：**只分发 twm.exe 单文件**——默认不随包
-   README/pdb/安装器；文档在仓库 README.md；pdb 仅崩溃取证按需单独给。
+9. **分发原则**（用户定 2026-12-31，二次裁决）：分发包 = **twm.exe +
+   README.md + CONFIG.EXAMPLE.TOML + SHA256SUMS.txt**（tools/package.ps1
+   产出 dist/twm-v<ver>.zip；dist/ 不入库）。CONFIG 示例由 twm 自身
+   `--dump-default-config` 生成（防与代码默认值漂移）。注意：配置格式是
+   TOML（v1.6 裁决），示例文件名 CONFIG.EXAMPLE.TOML（用户口述 .YAML 系
+   笔误，已按实际格式命名并在回复中声明）。
 
 ## 交互需求
 

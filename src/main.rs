@@ -350,13 +350,27 @@ unsafe fn class_of(h: H) -> String {
 
 /// 白名单 + 顶层判定（v1.6：配置驱动多 app；class/process 任一命中，
 /// 进程名 basename 主键——路径无关、绕开 Electron/Zed 类名撞车）
+/// v1.8.1：shell 类黑名单兜底——任务栏/桌面等系统窗进程同为 explorer.exe，
+/// 裸 process 条目会误收编（用户配置实测险踩）；黑名单类永不入局。
+const DENY_SHELL_CLASSES: &[&str] = &[
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "DummyDWMListenerWindow",
+    "EdgeUiInputTopWndClass",
+];
+
 unsafe fn is_whitelist_top_level(h: H) -> bool {
     if GetWindow(hw(h), GW_OWNER).map_or(false, |o| o.0 as isize != 0) {
         return false; // 有 owner = 非顶层
     }
+    let class = class_of(h);
+    if DENY_SHELL_CLASSES.contains(&class.as_str()) {
+        return false;
+    }
     let mut pid = 0u32;
     GetWindowThreadProcessId(hw(h), Some(&mut pid));
-    let class = class_of(h);
     let process = process_basename(pid);
     cfg().matches(
         if class.is_empty() {
@@ -1222,6 +1236,15 @@ unsafe fn create_msg_window() -> Option<HWND> {
 }
 
 fn main() {
+    // v1.8.1：--dump-default-config <path> 写默认配置模板（打包脚本生成
+    // CONFIG.EXAMPLE 用，避免示例与代码默认值漂移）；写完即退
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--dump-default-config") {
+        if let Some(path) = args.get(pos + 1) {
+            let _ = std::fs::write(path, config::default_toml());
+        }
+        return;
+    }
     tlog!("[twm] starting...");
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

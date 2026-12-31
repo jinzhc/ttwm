@@ -84,6 +84,10 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
   `class` 做 AND 可避免把它们误收编占槽（v1.6 教训：OR 语义曾把 WT 的
   XAML island 收编，薄条占槽挤走真窗）。class 值从第 4 步的 manage 日志行抄。
 - `process` 只写 basename（不带路径）→ Store 版/便携版/任意安装目录都命中。
+- **裸 process 条目是坑**：系统 shell 窗（任务栏/桌面/溢出岛等）常与目标 app
+  同进程（如 explorer.exe）——只写 process 会连它们一起收编。twm 有 shell
+  类黑名单兜底（任务栏/桌面等永不入局），但精确起见**建议必带 class**
+  （值从第 4 步 manage 日志行抄）。
 - 跑在终端里的 TUI app 无需单独配置：随终端窗平铺自动覆盖。
 - app 改名/更新映像名后需同步改配置（basename 完全匹配）。
 
@@ -100,8 +104,9 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
 
 ## 分发说明
 
-- **分发物 = `twm.exe` 单文件**（用户定原则：只分发 exe）。文档在仓库
-  README.md；pdb 仅崩溃取证按需单独给，不随包。
+- **分发包** = `twm.exe` + `README.md` + `CONFIG.EXAMPLE.TOML` +
+  `SHA256SUMS.txt`（`tools/package.ps1` 产出 zip；用户定原则）。
+  注：配置格式为 TOML（v1.6 裁决），故示例文件名 `.TOML`。
 - `tools/*.ps1`（probe-windows / release 等）= 仓库开发/测试脚本，**不进分发**。
 - 未签名 exe：SmartScreen 可能首跑警告（"更多信息 → 仍要运行"）；公司机器
   EDR 可能隔离——需加白/签名，非 twm 缺陷。

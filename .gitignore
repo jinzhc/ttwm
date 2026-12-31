@@ -2,3 +2,6 @@
 /target
 # 验证报告留 local，不入库（用户定 2026-12-31）
 /verification-reports/
+
+# 分发产物不入库（tools/package.ps1 产出）
+/dist
