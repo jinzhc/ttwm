@@ -1013,30 +1013,37 @@ unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     let mut g = ALTDRAG.lock().unwrap_or_else(|e| e.into_inner());
     match msg {
         WM_LBUTTONDOWN => {
+            let mut cur = POINT { x: 0, y: 0 };
+            let _ = GetCursorPos(&mut cur);
             let alt = (GetAsyncKeyState(VK_MENU_RAW) as u16 & 0x8000) != 0;
-            if alt {
-                let mut cur = POINT { x: 0, y: 0 };
-                let _ = GetCursorPos(&mut cur);
-                let h = top_level_under(cur.x, cur.y);
-                if h != 0 && is_managed_h(h) {
-                    let mut r = RECT {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    let _ = GetWindowRect(hw(h), &mut r);
-                    *g = Some((h, cur.x, cur.y, r.left, r.top));
-                    tlog!(
-                        "[dbg] altdrag down {h:#X} win=({},{}) cur=({},{})",
-                        r.left,
-                        r.top,
-                        cur.x,
-                        cur.y
-                    );
-                    enqueue_event(EVENT_SYSTEM_MOVESIZESTART, h); // 进预览模式
-                    return LRESULT(1); // 吞掉：这次点击不给 WT
-                }
+            let h = top_level_under(cur.x, cur.y);
+            let managed = h != 0 && is_managed_h(h);
+            // 决定性诊断：每个到达本钩子的左键按下都记一行——若用户
+            // Alt+drag 时此行不出现 = 事件被更前置的钩子（PowerToys Move?）
+            // 截走，twm 侧任何改动都无效
+            tlog!(
+                "[dbg] ll down cur=({},{}) alt={alt} h={h:#X} managed={managed}",
+                cur.x,
+                cur.y
+            );
+            if alt && managed {
+                let mut r = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                let _ = GetWindowRect(hw(h), &mut r);
+                *g = Some((h, cur.x, cur.y, r.left, r.top));
+                tlog!(
+                    "[dbg] altdrag down {h:#X} win=({},{}) cur=({},{})",
+                    r.left,
+                    r.top,
+                    cur.x,
+                    cur.y
+                );
+                enqueue_event(EVENT_SYSTEM_MOVESIZESTART, h); // 进预览模式
+                return LRESULT(1); // 吞掉：这次点击不给 WT
             }
         }
         WM_MOUSEMOVE => {
