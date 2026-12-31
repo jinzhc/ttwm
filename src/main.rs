@@ -533,8 +533,9 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
                 dirty.push(mi);
             }
             // LMB 按住 = 用户正在拖：实时记录落点矩形（handle_drag_end 信任
-            // 该记录而非活矩形，消除"MOVESIZEEND 前已被吸回原槽"的竞态）
-            if (GetAsyncKeyState(VK_LBUTTON_RAW) as u16 & 0x8000) != 0 {
+            // 该记录而非活矩形，消除"MOVESIZEEND 前已被吸回原槽"的竞态）。
+            // 用自跟踪 LMB 状态而非 GetAsyncKeyState（PowerToys 下不可靠）。
+            if LMB_DOWN.load(Ordering::Acquire) {
                 let r = window_rect(h);
                 st.drag_rect = Some((
                     h,
@@ -545,6 +546,13 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
                         r.bottom - r.top,
                     ),
                 ));
+                // 外部拖拽兼容：PowerToys Move / 其他工具移窗不走 WinEvent
+                // MOVESIZE，只有 LOCATIONCHANGE 流——LMB 按住 + 被管窗移动
+                // = 有人（或某工具）在拖它 → 进预览模式 + normalize 让位
+                if st.drag_preview != Some(h) {
+                    tlog!("[dbg] external drag start {h:#X}");
+                    st.drag_preview = Some(h);
+                }
             }
         }
         EVENT_SYSTEM_MOVESIZESTART => {
@@ -998,6 +1006,12 @@ static ALTDRAG: Mutex<Option<(H, i32, i32, i32, i32)>> = Mutex::new(None);
 // PowerToys 之后吞掉 Alt 事件，我们也已记录到原始按下/抬起。
 static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 
+// 左键状态自跟踪（鼠标 LL 事件可达，不信任 GetAsyncKeyState——PowerToys
+// 环境下异步键状态链不可靠，实测 Alt/LBUTTON 读 false）。用途：识别"外部
+// 拖拽进行中"（PowerToys Move / 原生标题栏拖：它们不走 WinEvent MOVESIZE，
+// 只有 LOCATIONCHANGE 流）→ 预览 + 让位摆位；左键抬起 → 落点管线。
+static LMB_DOWN: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn kb_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code != 0 {
         return CallNextHookEx(None, code, wp, lp);
@@ -1051,6 +1065,7 @@ unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     let mut g = ALTDRAG.lock().unwrap_or_else(|e| e.into_inner());
     match msg {
         WM_LBUTTONDOWN => {
+            LMB_DOWN.store(true, Ordering::Release);
             let mut cur = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut cur);
             let alt = ALT_DOWN.load(Ordering::Acquire);
@@ -1110,10 +1125,22 @@ unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
             }
         }
         WM_LBUTTONUP => {
+            LMB_DOWN.store(false, Ordering::Release);
             if let Some((h, _, _, _, _)) = g.take() {
                 tlog!("[dbg] altdrag up {h:#X}");
                 enqueue_event(EVENT_SYSTEM_MOVESIZEEND, h); // 落点判定走现有管线
                 return LRESULT(1);
+            }
+            // 外部拖拽（PowerToys/原生）的放手：drag_preview 有目标 → 注入
+            // MOVESIZEEND 走落点管线（重排+吸附）。重复注入无害：第二次
+            // 最近分区=当前排名，no-op。
+            let dp = {
+                let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                st.as_ref().and_then(|s| s.drag_preview)
+            };
+            if let Some(p) = dp {
+                tlog!("[dbg] external drag up {p:#X} -> drop");
+                enqueue_event(EVENT_SYSTEM_MOVESIZEEND, p);
             }
         }
         _ => {}
