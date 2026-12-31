@@ -401,8 +401,8 @@ unsafe fn normalize(st: &mut State, mi: usize) {
         {
             continue; // 实际已在位
         }
-        if lmb_down {
-            continue;
+        if lmb_down || st.drag_preview == Some(h) {
+            continue; // 用户正在拖该窗（MOVESIZESTART..END 区间或 LMB 按住）：让位摆位
         }
         if let Err(e) = SetWindowPos(
             hwnd,
@@ -514,6 +514,9 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             }
         }
         EVENT_OBJECT_DESTROY => {
+            if st.drag_preview == Some(h) {
+                st.drag_preview = None;
+            }
             unmanage(st, h, dirty);
         }
         EVENT_OBJECT_LOCATIONCHANGE => {
