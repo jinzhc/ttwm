@@ -1,7 +1,10 @@
 [package]
-name = "twm"
-version = "0.0.1"
+name = "ttwm"
+version = "2.0.0"
 edition = "2021"
+
+# 用户面向二进制名 = 包名（ttwm.exe / 进程 ttwm）；v2.0.0 品牌改名 twm→ttwm。
+# lib crate 同步改名 ttwm（src/ 内 use ttwm:: 引用）。
 
 [dependencies]
 windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemServices", "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_Devices_Display", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_Registry"] }

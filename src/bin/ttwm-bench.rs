@@ -1,18 +1,18 @@
-//! twm-bench — 「无闪屏 <16ms」红线实测工具。
+//! ttwm-bench — 「无闪屏 <16ms」红线实测工具。
 //!
-//! 流程：启动 count 个 Windows Terminal 窗口 → 用 twm::layout 算规范分区 →
+//! 流程：启动 count 个 Windows Terminal 窗口 → 用 ttwm::layout 算规范分区 →
 //! 一帧内对全部窗口一次性 SetWindowPos 应用 → 报耗时；矩形未变的第二遍
 //! 应零摆位（幂等）。
 //!
-//! 安全边界：只创建、只移动、只关闭**自己启动的**窗口（标题含 twm-bench），
+//! 安全边界：只创建、只移动、只关闭**自己启动的**窗口（标题含 ttwm-bench），
 //! 绝不触碰既有窗口（包括用户正在用的终端）。
 //!
 //! 用法：
-//!   twm-bench                 启动 9 窗并实测
-//!   twm-bench --count 5       5 窗实测
-//!   twm-bench --close         关闭本 bench 创建的窗口（WM_CLOSE，尽力而为）
-//!   twm-bench --relayout      对既有 bench 窗口做热路径实测（同步 vs 异步）
-//!   twm-bench --list          只列出现有 WT 窗口并退出
+//!   ttwm-bench                 启动 9 窗并实测
+//!   ttwm-bench --count 5       5 窗实测
+//!   ttwm-bench --close         关闭本 bench 创建的窗口（WM_CLOSE，尽力而为）
+//!   ttwm-bench --relayout      对既有 bench 窗口做热路径实测（同步 vs 异步）
+//!   ttwm-bench --list          只列出现有 WT 窗口并退出
 //!
 //! 注意：测量前应停掉其它 WM（GlazeWM），否则它会跟摆位打架。
 
@@ -55,7 +55,7 @@ const SPI_GETWORKAREA: u32 = 0x0030;
 const WM_CLOSE: u32 = 0x0010;
 const GW_OWNER: u32 = 4;
 const WT_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
-const BENCH_TITLE: &str = "twm-bench";
+const BENCH_TITLE: &str = "ttwm-bench";
 
 thread_local! {
     static FOUND: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
@@ -91,12 +91,12 @@ fn window_title(hwnd: HWND) -> String {
     }
 }
 
-fn primary_work_area() -> twm::layout::WorkArea {
+fn primary_work_area() -> ttwm::layout::WorkArea {
     let mut rc = RECT::default();
     unsafe {
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut RECT as *mut c_void, 0);
     }
-    twm::layout::WorkArea {
+    ttwm::layout::WorkArea {
         x: rc.left,
         y: rc.top,
         w: rc.right - rc.left,
@@ -104,12 +104,12 @@ fn primary_work_area() -> twm::layout::WorkArea {
     }
 }
 
-/// 启动一个 WT 窗口（无害命令：cmd 停在提示符；标题 twm-bench 便于识别）。
+/// 启动一个 WT 窗口（无害命令：cmd 停在提示符；标题 ttwm-bench 便于识别）。
 /// 返回新窗口的 HWND；三种语法依次尝试，各等至多 4 秒。
 fn launch_one() -> Option<HWND> {
     let candidates: [&[&str]; 3] = [
-        &["-w", "new", "cmd", "/k", "title twm-bench"],
-        &["cmd", "/k", "title twm-bench"],
+        &["-w", "new", "cmd", "/k", "title ttwm-bench"],
+        &["cmd", "/k", "title ttwm-bench"],
         &["-w", "new", "pwsh", "-NoLogo", "-NoExit"],
     ];
     for args in candidates {
@@ -136,7 +136,7 @@ fn bench_windows() -> Vec<HWND> {
         .collect()
 }
 
-fn set_pos(h: HWND, r: &twm::layout::Rect, async_: bool) {
+fn set_pos(h: HWND, r: &ttwm::layout::Rect, async_: bool) {
     let mut flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
     if async_ {
         flags |= SWP_ASYNCWINDOWPOS;
@@ -146,7 +146,7 @@ fn set_pos(h: HWND, r: &twm::layout::Rect, async_: bool) {
     }
 }
 
-fn rect_matches(h: HWND, r: &twm::layout::Rect) -> bool {
+fn rect_matches(h: HWND, r: &ttwm::layout::Rect) -> bool {
     let mut rc = RECT::default();
     unsafe {
         GetWindowRect(h, &mut rc);
@@ -159,18 +159,18 @@ fn rect_matches(h: HWND, r: &twm::layout::Rect) -> bool {
 fn relayout_mode() {
     let wins = bench_windows();
     if wins.is_empty() {
-        eprintln!("no twm-bench windows found; run `twm-bench` first");
+        eprintln!("no ttwm-bench windows found; run `ttwm-bench` first");
         std::process::exit(1);
     }
     let n = wins.len();
     let wa = primary_work_area();
-    let canonical = twm::layout::to_pixels(&twm::layout::slots(n), &wa);
-    println!("== twm-bench --relayout (warm) ==");
+    let canonical = ttwm::layout::to_pixels(&ttwm::layout::slots(n), &wa);
+    println!("== ttwm-bench --relayout (warm) ==");
     println!("windows: {n}; work area: {}x{}", wa.w, wa.h);
 
-    let scramble = |off: i32| -> Vec<twm::layout::Rect> {
+    let scramble = |off: i32| -> Vec<ttwm::layout::Rect> {
         (0..n)
-            .map(|i| twm::layout::Rect {
+            .map(|i| ttwm::layout::Rect {
                 x: wa.x + off + i as i32 * 12,
                 y: wa.y + off,
                 w: 320,
@@ -290,7 +290,7 @@ fn main() {
         .unwrap_or(9);
 
     let wa = primary_work_area();
-    println!("== twm-bench ==");
+    println!("== ttwm-bench ==");
     println!("work area (primary): {}x{} @ ({},{})", wa.w, wa.h, wa.x, wa.y);
     println!("target count: {count}");
 
@@ -322,13 +322,13 @@ fn main() {
 
     // 2) 布局计算（纯函数）
     let t0 = Instant::now();
-    let slots = twm::layout::slots(n);
-    let rects = twm::layout::to_pixels(&slots, &wa);
+    let slots = ttwm::layout::slots(n);
+    let rects = ttwm::layout::to_pixels(&slots, &wa);
     let layout_us = t0.elapsed().as_micros();
 
     // 3) pass 1：一帧内全部应用（同步 SetWindowPos，含目标进程处理时间）
     const FLAGS: u32 = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    let mut applied: Vec<twm::layout::Rect> = Vec::with_capacity(n);
+    let mut applied: Vec<ttwm::layout::Rect> = Vec::with_capacity(n);
     let mut per_win_us: Vec<u128> = Vec::with_capacity(n);
     let t0 = Instant::now();
     for (i, &h) in created.iter().enumerate() {
@@ -376,7 +376,7 @@ fn main() {
         p1_ms
     );
     println!(
-        "note: bench windows titled '{}' are still on screen; clean up with `twm-bench --close`",
+        "note: bench windows titled '{}' are still on screen; clean up with `ttwm-bench --close`",
         BENCH_TITLE
     );
 }

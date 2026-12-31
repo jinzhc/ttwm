@@ -1,5 +1,5 @@
-//! twm — 轻量高性能 Windows 平铺窗口管理器（入口 / Win32 后端）。
-//! 规格：AGENTS.md v2.1；布局语义全在 `twm::layout`（纯函数，17 单测钉死）。
+//! ttwm — 轻量高性能 Windows 平铺窗口管理器（入口 / Win32 后端）。
+//! 规格：AGENTS.md v2.1；布局语义全在 `ttwm::layout`（纯函数，17 单测钉死）。
 //!
 //! 架构：
 //!   SetWinEventHook(SHOW/DESTROY/LOCATIONCHANGE/MOVESIZESTART/END/FOREGROUND)
@@ -12,7 +12,7 @@
 //! 入局的新窗强制归意图屏，解决"开在哪块屏"）。
 //!
 //! v1 边界（规格见 AGENTS.md）：
-//!   - 白名单配置驱动（~/.twm/config.toml，TOML，进程名 basename 主键、
+//!   - 白名单配置驱动（~/.ttwm/config.toml，TOML，进程名 basename 主键、
 //!     路径无关；v1.6）；首运行播种带注释默认模板；Win+/ 启动目标可配置
 //!   - 热键：Win+/ 新终端、Alt+Shift+Q 退出；注册失败仅记日志（无 LL 兜底）。
 //!     Alt+方向移焦热键 v1.5.5 删除：RegisterHotKey 全局生效会吞掉资源管理器等
@@ -23,7 +23,7 @@
 //!   未做：真全屏（非最大化）特判
 //!
 //! v1.3 (2026-12-31)：无控制台后台运行（windows subsystem）+ 通知区常驻托盘
-//! （右键菜单：打开日志/退出）+ 日志落盘（%LOCALAPPDATA%\twm\twm.log）+
+//! （右键菜单：打开日志/退出）+ 日志落盘（%LOCALAPPDATA%\ttwm\ttwm.log）+
 //! 拖动目标预览（拖动中 overlay 半透明高亮落点分区）。
 //!
 //! v1.5 (2026-12-31，用户决定)：**不支持 Alt+drag / PowerToys 拖拽兼容**。
@@ -70,8 +70,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use twm::config;
-use twm::layout::{self, WorkArea};
+use ttwm::config;
+use ttwm::layout::{self, WorkArea};
 
 // ---------------------------------------------------------------- 日志
 // v1.3：windows subsystem 无控制台 → 日志落盘（每会话截断重写；崩溃取证靠
@@ -82,7 +82,7 @@ fn log_path() -> std::path::PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    base.join("twm").join("twm.log")
+    base.join("ttwm").join("ttwm.log")
 }
 
 fn log_write(msg: String) {
@@ -120,7 +120,7 @@ fn hw(h: H) -> HWND {
 }
 
 /// v1 白名单：Windows Terminal 窗口类（wt.exe 只是启动器）。配置化是下一版。
-/// v1.6：白名单配置驱动（~/.twm/config.toml）；进程名主键、路径无关。
+/// v1.6：白名单配置驱动（~/.ttwm/config.toml）；进程名主键、路径无关。
 /// v1.7：Mutex（托盘"收编焦点窗"热重载写配置）
 static CONFIG: std::sync::Mutex<config::Config> = std::sync::Mutex::new(config::Config {
     new_terminal: String::new(),
@@ -198,7 +198,7 @@ unsafe extern "system" fn win_event_cb(
         win_event_cb_inner(hook, event, hwnd, id_object, id_child, dw_event_thread, dw_ms_time)
     }));
     if r.is_err() {
-        tlog!("[twm] PANIC in win_event_cb (event={event:#x}) — swallowed, WM survives");
+        tlog!("[ttwm] PANIC in win_event_cb (event={event:#x}) — swallowed, WM survives");
     }
 }
 
@@ -483,7 +483,7 @@ unsafe fn normalize(st: &mut State, mi: usize) {
             th,
             SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE,
         ) {
-            tlog!("[twm] SetWindowPos {h:#X} failed: {e}");
+            tlog!("[ttwm] SetWindowPos {h:#X} failed: {e}");
         }
     }
 }
@@ -514,7 +514,7 @@ unsafe fn manage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hw(h), Some(&mut pid));
     tlog!(
-        "[twm] manage {h:#X} '{}' class={} process={} (monitor #{mi}{})",
+        "[ttwm] manage {h:#X} '{}' class={} process={} (monitor #{mi}{})",
         win_title(h),
         class_of(h),
         process_basename(pid).unwrap_or_default(),
@@ -526,7 +526,7 @@ unsafe fn unmanage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
     if let Some(mi) = st.managed.remove(&h) {
         st.monitors[mi].order.retain(|x| *x != h);
         dirty.push(mi);
-        tlog!("[twm] unmanage {h:#X} '{}'（回缩重排）", win_title(h));
+        tlog!("[ttwm] unmanage {h:#X} '{}'（回缩重排）", win_title(h));
     }
 }
 
@@ -546,7 +546,7 @@ unsafe fn handle_drag_end(st: &mut State, h: H, mi: usize, dirty: &mut Vec<usize
     let mi_now = monitor_index_of_point(st, c);
     if mi_now != mi {
         // 跨屏拖动：用户主动离场——移出旧屏排名，落点保持浮动
-        tlog!("[twm] drag off-monitor: {h:#X} released（留在落点浮动）");
+        tlog!("[ttwm] drag off-monitor: {h:#X} released（留在落点浮动）");
         unmanage(st, h, dirty);
         return;
     }
@@ -567,7 +567,7 @@ unsafe fn handle_drag_end(st: &mut State, h: H, mi: usize, dirty: &mut Vec<usize
         if let Some(cur) = st.monitors[mi].order.iter().position(|x| *x == h) {
             if target != cur {
                 layout::move_to_rank(&mut st.monitors[mi].order, cur, target);
-                tlog!("[twm] drag rank {cur} -> {target}");
+                tlog!("[ttwm] drag rank {cur} -> {target}");
             }
         }
     }
@@ -635,7 +635,7 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             if managed_now {
                 st.last_focus = Some(h);
             }
-            tlog!("[twm] fg {h:#X} managed={managed_now}");
+            tlog!("[ttwm] fg {h:#X} managed={managed_now}");
         }
         _ => {}
     }
@@ -759,7 +759,7 @@ static LAST_OV_RECT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 static OV_MODE: AtomicIsize = AtomicIsize::new(0);
 
 unsafe fn create_overlay() -> Option<HWND> {
-    let class_name: Vec<u16> = "twm_overlay\0".encode_utf16().collect();
+    let class_name: Vec<u16> = "ttwm_overlay\0".encode_utf16().collect();
     let hinst = HINSTANCE(GetModuleHandleW(PCWSTR::null()).ok()?.0);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -851,7 +851,7 @@ unsafe fn set_overlay(mode: i32, x: i32, y: i32, w: i32, h: i32) {
         let _ = InvalidateRect(Some(hw(ov)), None, true);
         let _ = UpdateWindow(hw(ov)); // 立即重绘，不等泵下一轮
     }
-    tlog!("[twm] overlay show mode={mode} ({x},{y},{w},{h})");
+    tlog!("[ttwm] overlay show mode={mode} ({x},{y},{w},{h})");
     let _ = SetWindowPos(
         hw(ov),
         None,
@@ -921,7 +921,7 @@ unsafe fn make_tray_icon() -> HICON {
     let hbmp_color = CreateBitmap(w, w, 1, 32, Some(xor.as_mut_ptr() as *mut _));
     let hbmp_mask = CreateBitmap(w, w, 1, 1, Some(and.as_mut_ptr() as *mut _));
     if hbmp_color.is_invalid() || hbmp_mask.is_invalid() {
-        tlog!("[twm] tray icon: CreateBitmap failed");
+        tlog!("[ttwm] tray icon: CreateBitmap failed");
         return HICON::default();
     }
     let ii = ICONINFO {
@@ -947,15 +947,15 @@ unsafe fn add_tray_icon(mhwnd: HWND) {
         hIcon: make_tray_icon(),
         ..Default::default()
     };
-    let tip = widen("tiling-wm");
+    let tip = widen("ttwm · tiny tiling WM");
     for (i, &c) in tip.iter().enumerate().take(nid.szTip.len()) {
         nid.szTip[i] = c;
     }
     if Shell_NotifyIconW(NIM_ADD, &mut nid).as_bool() {
         TRAY_ICON.store(nid.hIcon.0 as isize, Ordering::Release);
-        tlog!("[twm] tray icon added");
+        tlog!("[ttwm] tray icon added");
     } else {
-        tlog!("[twm] tray icon add FAILED");
+        tlog!("[ttwm] tray icon add FAILED");
     }
 }
 
@@ -975,7 +975,7 @@ unsafe fn remove_tray_icon() {
     if h != 0 {
         let _ = DestroyIcon(HICON(h as *mut _));
     }
-    tlog!("[twm] tray icon removed");
+    tlog!("[ttwm] tray icon removed");
 }
 
 unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
@@ -994,7 +994,7 @@ unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
 }
 
 // ---------------------------------------------------------------- 开机自启
-// v1.5.4：托盘"开机自启"勾选项。HKCU\...\CurrentVersion\Run 值名 twm =
+// v1.5.4：托盘"开机自启"勾选项。HKCU\...\CurrentVersion\Run 值名 ttwm =
 // 带引号 exe 路径；per-user、免管理员。任务计划程序路线非提权被拒
 // （AGENTS.md），故选 Run 键。勾选状态每次开菜单时现查。
 
@@ -1019,7 +1019,7 @@ unsafe fn open_run_key() -> Option<HKEY> {
 
 unsafe fn autostart_is_on() -> bool {
     let Some(hkey) = open_run_key() else { return false };
-    let name = widen("twm");
+    let name = widen("ttwm");
     let mut size: u32 = 0;
     let r = RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, None, None, Some(&mut size));
     let on = r.is_ok() && size > 0;
@@ -1029,7 +1029,7 @@ unsafe fn autostart_is_on() -> bool {
 
 unsafe fn autostart_set(on: bool) -> bool {
     let Some(hkey) = open_run_key() else { return false };
-    let name = widen("twm");
+    let name = widen("ttwm");
     let ok = if on {
         match std::env::current_exe() {
             Ok(exe) => {
@@ -1052,8 +1052,8 @@ unsafe fn autostart_set(on: bool) -> bool {
 
 unsafe fn spawn_wt() {
     match Command::new(&cfg().new_terminal).spawn() {
-        Ok(_) => tlog!("[twm] Win+/ -> wt.exe spawned"),
-        Err(e) => tlog!("[twm] spawn wt.exe failed: {e}"),
+        Ok(_) => tlog!("[ttwm] Win+/ -> wt.exe spawned"),
+        Err(e) => tlog!("[ttwm] spawn wt.exe failed: {e}"),
     }
 }
 
@@ -1064,7 +1064,7 @@ unsafe fn install_hotkeys(mhwnd: HWND) {
     ];
     for (id, mods, vk) in regs {
         let ok = RegisterHotKey(Some(mhwnd), id, mods, vk.0 as u32).is_ok();
-        tlog!("[twm] hotkey id={id} mods={mods:?} vk={vk:?} -> {}", if ok { "OK" } else { "FAILED" });
+        tlog!("[ttwm] hotkey id={id} mods={mods:?} vk={vk:?} -> {}", if ok { "OK" } else { "FAILED" });
     }
 }
 
@@ -1080,7 +1080,7 @@ unsafe fn install_hooks() {
     for ev in events {
         // 0 = WINEVENT_OUTOFCONTEXT（0.101 未导出该常量，用字面值）
         let _hook = SetWinEventHook(ev, ev, None, Some(win_event_cb), 0, 0, 0);
-        tlog!("[twm] hook {ev:#x} installed");
+        tlog!("[ttwm] hook {ev:#x} installed");
     }
 }
 
@@ -1093,7 +1093,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     })) {
         Ok(v) => v,
         Err(_) => {
-            tlog!("[twm] PANIC in wnd_proc (msg={msg:#x}) — swallowed, WM survives");
+            tlog!("[ttwm] PANIC in wnd_proc (msg={msg:#x}) — swallowed, WM survives");
             LRESULT(0)
         }
     }
@@ -1144,7 +1144,7 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                 MENU_AUTOSTART => {
                     let on = unsafe { autostart_is_on() };
                     let ok = unsafe { autostart_set(!on) };
-                    tlog!("[twm] autostart -> {} (ok={})", !on, ok);
+                    tlog!("[ttwm] autostart -> {} (ok={})", !on, ok);
                 }
                 MENU_LOG => {
                     let _ = Command::new("notepad").arg(log_path()).spawn();
@@ -1184,7 +1184,7 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
                         st.intent = Some((m, std::time::Instant::now()));
                         (m, src)
                     };
-                    tlog!("[twm] Win+/ -> intent monitor #{mi} ({src})");
+                    tlog!("[ttwm] Win+/ -> intent monitor #{mi} ({src})");
                     spawn_wt();
                 }
                 _ => {}
@@ -1200,7 +1200,7 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
 }
 
 unsafe fn create_msg_window() -> Option<HWND> {
-    let class_name: Vec<u16> = "twm_msg_window\0".encode_utf16().collect();
+    let class_name: Vec<u16> = "ttwm_msg_window\0".encode_utf16().collect();
     let hm = GetModuleHandleW(PCWSTR::null()).ok()?;
     let hinst = HINSTANCE(hm.0);
     let wc = WNDCLASSEXW {
@@ -1245,7 +1245,7 @@ fn main() {
         }
         return;
     }
-    tlog!("[twm] starting...");
+    tlog!("[ttwm] starting...");
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -1254,18 +1254,49 @@ fn main() {
     let _instance_guard = match TcpListener::bind("127.0.0.1:47654") {
         Ok(l) => l,
         Err(_) => {
-            tlog!("[twm] already running; exit");
+            tlog!("[ttwm] already running; exit");
             return;
         }
     };
 
     let Some(mhwnd) = (unsafe { create_msg_window() }) else {
-        tlog!("[twm] FATAL: message window creation failed");
+        tlog!("[ttwm] FATAL: message window creation failed");
         return;
     };
 
-    // v1.6：配置加载（首运行播种带注释默认模板到 ~/.twm/config.toml）
+    // v1.6：配置加载（首运行播种带注释默认模板到 ~/.ttwm/config.toml）
     let cpath = config::config_path();
+    // v2.0.0 品牌迁移：旧 ~/.twm/config.toml 一次性拷贝（不丢用户条目）
+    let legacy_cfg = {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        home.join(".twm").join("config.toml")
+    };
+    if !cpath.exists() && legacy_cfg.exists() {
+        if let Some(dir) = cpath.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::copy(&legacy_cfg, &cpath).is_ok() {
+            tlog!(
+                "[ttwm] migrated legacy config {} -> {}",
+                legacy_cfg.display(),
+                cpath.display()
+            );
+        }
+    }
+    // v2.0.0：清理旧 Run 值名 twm（新名 ttwm；避免双值并存）
+    unsafe {
+        if let Some(hkey) = open_run_key() {
+            let old = widen("twm");
+            if RegQueryValueExW(hkey, PCWSTR(old.as_ptr()), None, None, None, None).is_ok() {
+                let _ = RegDeleteValueW(hkey, PCWSTR(old.as_ptr()));
+                tlog!("[ttwm] removed legacy Run value twm (renamed ttwm)");
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
     let text = match std::fs::read_to_string(&cpath) {
         Ok(t) => t,
         Err(_) => {
@@ -1273,21 +1304,21 @@ fn main() {
                 let _ = std::fs::create_dir_all(dir);
             }
             let _ = std::fs::write(&cpath, config::default_toml());
-            tlog!("[twm] config seeded: {}", cpath.display());
+            tlog!("[ttwm] config seeded: {}", cpath.display());
             config::default_toml()
         }
     };
     let cfg = config::parse(&text).unwrap_or_else(|e| {
-        tlog!("[twm] config parse failed ({e}) -> fallback default whitelist");
+        tlog!("[ttwm] config parse failed ({e}) -> fallback default whitelist");
         config::parse(&config::default_toml()).expect("default must parse")
     });
     tlog!(
-        "[twm] whitelist {} entries; new_terminal={}",
+        "[ttwm] whitelist {} entries; new_terminal={}",
         cfg.windows.len(),
         cfg.new_terminal
     );
     for w in &cfg.windows {
-        tlog!("[twm]   whitelist: {} process={:?} class={:?}", w.name, w.process, w.class);
+        tlog!("[ttwm]   whitelist: {} process={:?} class={:?}", w.name, w.process, w.class);
     }
     *CONFIG.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
     MAIN_HWND.store(mhwnd.0 as isize, Ordering::Release);
@@ -1333,9 +1364,9 @@ fn main() {
         if let Some(ov) = create_overlay() {
             OVERLAY_HWND.store(ov.0 as isize, Ordering::Release);
             let _ = SetTimer(Some(ov), 1, 1000, None);
-            tlog!("[twm] overlay created {:#X}", ov.0 as isize);
+            tlog!("[ttwm] overlay created {:#X}", ov.0 as isize);
         } else {
-            tlog!("[twm] overlay creation FAILED");
+            tlog!("[ttwm] overlay creation FAILED");
         }
         // 当前前台的被管窗口立即上绿框（overlay 只靠 drain 更新的话，
         // 启动后若无事件会一直不显示——init 必须直接摆一次）
@@ -1346,13 +1377,13 @@ fn main() {
             show_focus_overlay(fg_h);
         }
         tlog!(
-            "[twm] init: {} monitor(s), {} managed window(s)",
+            "[ttwm] init: {} monitor(s), {} managed window(s)",
             st.monitors.len(),
             st.managed.len()
         );
     }
 
-    tlog!("[twm] ready. Win+/ 新终端 | 点击窗口移焦 | 拖动重排 | 托盘右键菜单 | Alt+Shift+Q 退出");
+    tlog!("[ttwm] ready. Win+/ 新终端 | 点击窗口移焦 | 拖动重排 | 托盘右键菜单 | Alt+Shift+Q 退出");
 
     unsafe {
         let mut msg = MSG::default();
@@ -1366,5 +1397,5 @@ fn main() {
         }
     }
     unsafe { remove_tray_icon() };
-    tlog!("[twm] bye.");
+    tlog!("[ttwm] bye.");
 }

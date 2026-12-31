@@ -1,4 +1,4 @@
-//! twm 白名单配置（纯函数 + 单测）：`~/.twm/config.toml`
+//! ttwm 白名单配置（纯函数 + 单测）：`~/.ttwm/config.toml`
 //!
 //! v1.6 (2026-12-31)：白名单从硬编码 WT 单条 → 配置驱动多 app（用户拍板：
 //! 同时支持多个终端/TUI 宿主；Win+/ 只启动指定 terminal；任何启动方式
@@ -205,14 +205,14 @@ fn parse_string_or_array(v: &str, ln: usize) -> Result<Vec<String>, String> {
     }
 }
 
-/// 默认配置模板（首次运行播种到 ~/.twm/config.toml）
+/// 默认配置模板（首次运行播种到 ~/.ttwm/config.toml）
 ///
 /// 清单依据（2026-12-31 用户拍板）：个人 trio（wt/ely/warp）+ GitHub star
 /// top5（实测：terminal 105.8k / alacritty 66.8k / warp 66.5k / hyper 44.7k /
 /// kitty 36.3k；wezterm 30.2k 第六作可选示例）+ cmd/powershell/pwsh。
 pub fn default_toml() -> String {
-    r#"# twm 配置 — 白名单 + Win+/ 启动目标
-# 格式：TOML。改完重启 twm 生效。
+    r#"# ttwm 配置 — 白名单 + Win+/ 启动目标
+# 格式：TOML。改完重启 ttwm 生效。
 #
 # 匹配规则：条目内 class 与 process **同时存在取交集（AND）**；只其一则单键
 # 匹配；两者皆空不匹配任何窗。AND 保精度：白名单进程的辅助顶层窗（WT 的
@@ -283,13 +283,13 @@ process = "pwsh.exe"
     .to_string()
 }
 
-/// 配置路径：~/.twm/config.toml（用户根目录 .twm，用户指定）
+/// 配置路径：~/.ttwm/config.toml（用户根目录 .ttwm，用户指定）
 pub fn config_path() -> std::path::PathBuf {
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    home.join(".twm").join("config.toml")
+    home.join(".ttwm").join("config.toml")
 }
 
 #[cfg(test)]

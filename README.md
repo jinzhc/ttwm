@@ -1,4 +1,6 @@
-# twm — 轻量 Windows 平铺窗口管理器
+# ttwm — 轻量 Windows 平铺窗口管理器
+
+> **ttwm** — a tiny tiling window manager for Windows, built for AI coding agent terminals. Single self-contained exe, zero dependencies.
 
 单文件 exe，无安装、无运行时依赖、免管理员。把白名单终端/TUI 宿主窗口按
 规范布局自动平铺；其余窗口完全不干预。
@@ -33,19 +35,19 @@
   （per-user，免管理员）；右键托盘即达日志/退出。
 - **分发=发一个 zip**：exe + 手册 + 配置示例 + SHA256 自证。Store 版/便携版/
   任意安装目录都命中（进程名匹配，与安装路径无关）。
-- **出事可追**：日志实时落盘（`%LOCALAPPDATA%\twm\twm.log`）、单实例守卫
+- **出事可追**：日志实时落盘（`%LOCALAPPDATA%\ttwm\ttwm.log`）、单实例守卫
   防双开、回调 panic 防护（崩溃时 WM 存活不留僵尸窗口）。
 
 ## 快速开始
 
-1. 双击 `twm.exe`（无控制台窗口，后台运行；通知区出现绿色环图标）。
+1. 双击 `ttwm.exe`（无控制台窗口，后台运行；通知区出现绿色环图标）。
 2. 通知区右键图标 = 菜单：**打开日志 / 开机自启 / 退出**。
 3. 热键：
 
    | 组合键 | 作用 |
    |---|---|
    | `Win+/` | 新开一个终端（启动 `new_terminal` 配置项，默认 wt.exe；开在光标所在屏/焦点屏） |
-   | `Alt+Shift+Q` | 退出 twm（窗口还原为浮动，不留僵尸） |
+   | `Alt+Shift+Q` | 退出 ttwm（窗口还原为浮动，不留僵尸） |
    | 鼠标点击窗口 | 切换焦点（绿环标记当前焦点窗） |
 
    > 注意：`Alt+方向` **不是**热键（v1.5.5 起删除：全局注册会吞掉资源管理器
@@ -62,10 +64,10 @@
 - 最小化/最大化 = 槽位保留（不摆位），还原自动回槽。
 - 单屏 9 个是已验证目标形态（主屏每窗 ≥1280×692）。
 
-## 配置（`~/.twm/config.toml`）
+## 配置（`~/.ttwm/config.toml`）
 
-首运行自动在用户根目录 `.twm/` 播种带注释的默认模板——**打开它就是一份说明书**。
-改完**重启 twm 生效**。格式 TOML（有注释、无缩进陷阱、显式引号）。
+首运行自动在用户根目录 `.ttwm/` 播种带注释的默认模板——**打开它就是一份说明书**。
+改完**重启 ttwm 生效**。格式 TOML（有注释、无缩进陷阱、显式引号）。
 
 ```toml
 new_terminal = "wt.exe"   # Win+/ 启动的目标
@@ -96,17 +98,17 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
 
 1. **查进程名**：打开目标 app → 任务管理器 → "详细信息"页 → 找到它的进程名
    （如 `arke.exe`）。
-2. **写配置**：`~/.twm/config.toml` 加一条：
+2. **写配置**：`~/.ttwm/config.toml` 加一条：
    ```toml
    [[window]]
    name = "My App"          # 仅日志/可读性用
    process = "arke.exe"     # 进程映像 basename：大小写不敏感、与安装路径无关
    ```
    `class` 是可选精度键（见下），不写就只按进程名匹配。
-3. **重启 twm**（配置启动时加载）。
-4. **验证**：启动该 app → 窗自动入局平铺；日志（`%LOCALAPPDATA%\twm\twm.log`）
+3. **重启 ttwm**（配置启动时加载）。
+4. **验证**：启动该 app → 窗自动入局平铺；日志（`%LOCALAPPDATA%\ttwm\ttwm.log`）
    出现 `manage 0x... '标题' class=... process=... (monitor #N)` 即成功。
-   **这行的 class/process 是 twm 自读的准确值**——想要精度（防同进程辅助窗
+   **这行的 class/process 是 ttwm 自读的准确值**——想要精度（防同进程辅助窗
    误收编，见下）时把日志里的 `class=` 抄进配置条目即可，全程零工具。
 
 匹配规则：
@@ -118,7 +120,7 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
   XAML island 收编，薄条占槽挤走真窗）。class 值从第 4 步的 manage 日志行抄。
 - `process` 只写 basename（不带路径）→ Store 版/便携版/任意安装目录都命中。
 - **裸 process 条目是坑**：系统 shell 窗（任务栏/桌面/溢出岛等）常与目标 app
-  同进程（如 explorer.exe）——只写 process 会连它们一起收编。twm 有 shell
+  同进程（如 explorer.exe）——只写 process 会连它们一起收编。ttwm 有 shell
   类黑名单兜底（任务栏/桌面等永不入局），但精确起见**建议必带 class**
   （值从第 4 步 manage 日志行抄）。
 - 跑在终端里的 TUI app 无需单独配置：随终端窗平铺自动覆盖。
@@ -126,8 +128,8 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
 
 ## 日志与取证
 
-- 日志：`%LOCALAPPDATA%\twm\twm.log`（每会话截断；托盘"打开日志"直取）。
-- 崩溃取证：随包可选 `twm.pdb`（调试符号，不影响运行）。
+- 日志：`%LOCALAPPDATA%\ttwm\ttwm.log`（每会话截断；托盘"打开日志"直取）。
+- 崩溃取证：随包可选 `ttwm.pdb`（调试符号，不影响运行）。
 
 ## 开机自启
 
@@ -137,12 +139,12 @@ cmd.exe / powershell.exe / pwsh.exe（可选示例注释在模板里：WezTerm�
 
 ## 分发说明
 
-- **分发包** = `twm.exe` + `README.md` + `CONFIG.EXAMPLE.TOML` +
+- **分发包** = `ttwm.exe` + `README.md` + `CONFIG.EXAMPLE.TOML` +
   `SHA256SUMS.txt`（`tools/package.ps1` 产出 zip；用户定原则）。
   注：配置格式为 TOML（v1.6 裁决），故示例文件名 `.TOML`。
 - `tools/*.ps1`（probe-windows / release 等）= 仓库开发/测试脚本，**不进分发**。
 - 未签名 exe：SmartScreen 可能首跑警告（"更多信息 → 仍要运行"）；公司机器
-  EDR 可能隔离——需加白/签名，非 twm 缺陷。
+  EDR 可能隔离——需加白/签名，非 ttwm 缺陷。
 - 互斥：勿与 GlazeWM 等其他窗口管理器同跑。
 
 ## 已知限制

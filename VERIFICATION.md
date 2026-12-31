@@ -1,4 +1,4 @@
-# twm 验证清单（VERIFICATION.md）
+# ttwm 验证清单（VERIFICATION.md）
 
 **规则（用户定，2026-12-31）**：每次改版（任何 commit）必须按本清单跑一遍，
 并在回复中附结果报告（逐项 PASS/FAIL/PENDING + 证据）。**帕累托原则**：
@@ -8,20 +8,20 @@
 v1.6.2 以 AND 交集语义修复。
 
 执行环境：Windows 11 双屏（主屏 3840x2160 + 副屏 2560x1440 系）；
-twm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\twm\twm.log`。
+ttwm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\ttwm\ttwm.log`。
 
 ## A. 构建与单测
 
 | # | 项 | 方法 | 通过标准 |
 |---|---|------|---------|
 | A1 | 单测 | `cargo test --lib` | 全过（layout + config） |
-| A2 | 构建 | `cargo build --release --bin twm` | 0 error 0 warning |
+| A2 | 构建 | `cargo build --release --bin ttwm` | 0 error 0 warning |
 
 ## B. 启动sanity（日志）
 
 | # | 项 | 方法 | 通过标准 |
 |---|---|------|---------|
-| B1 | 配置播种/加载 | 首运行删 `~/.twm/config.toml` 后启动 | 日志 `config seeded` + 白名单条目数正确；二次启动 `config` 加载无 seeded |
+| B1 | 配置播种/加载 | 首运行删 `~/.ttwm/config.toml` 后启动 | 日志 `config seeded` + 白名单条目数正确；二次启动 `config` 加载无 seeded |
 | B2 | 钩子/热键/托盘 | 日志 | WinEvent 6 钩子 + hotkey id=5/6 + `tray icon added`；**无** mouse/kb LL 钩子行（v1.5 已删） |
 | B3 | 绿环初始化 | 日志 `overlay show mode=0` | 有（前台被管窗上环） |
 
@@ -37,7 +37,7 @@ twm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\twm\twm.log`。
 | # | 项 | 方法 | 通过标准 |
 |---|---|------|---------|
 | D1 | 槽位正确 | 截屏 + probe/枚举矩形 vs slots(n) | 每窗中心落在其排名槽内；无缝隙异常 |
-| D2 | 无关窗不干预 | 截屏 | 非白名单窗（Obsidian/VSCode/PowerPoint 等）位置不被 twm 改动 |
+| D2 | 无关窗不干预 | 截屏 | 非白名单窗（Obsidian/VSCode/PowerPoint 等）位置不被 ttwm 改动 |
 | D3 | 关窗回缩 | 关一个被管窗 | 其余按创建序回缩不留洞；日志 `unmanage ... 回缩重排` |
 | D4 | 最小化槽位保留 | 最小化一窗 | 其余不动；还原回原槽 |
 | D5 | 无事件风暴 | 日志 1s 采样 | LOCATIONCHANGE/drain 无每秒数百自激 |
@@ -57,7 +57,7 @@ twm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\twm\twm.log`。
 |---|---|------|---------|
 | F1 | 标题栏拖拽预览+重排 | 真鼠标或合成拖拽 | 拖中绿罩高亮落点分区；放手吸附+排名序重排（日志 `drag rank`） |
 | F2 | Win+/ 意图屏 | 光标放副屏按 Win+/ | 日志 `intent monitor #0 (cursor)`；新窗落副屏 |
-| F3 | 托盘菜单 | 右键托盘 | 菜单四项；开机自启勾选写/删 HKCU Run 值 `twm` |
+| F3 | 托盘菜单 | 右键托盘 | 菜单四项；开机自启勾选写/删 HKCU Run 值 `ttwm` |
 | F6 | 自定义 app 手动收编 | 任务管理器进程名→配置→重启 | app 窗入局平铺 + 日志 `manage ... class=... process=...` 行 |
 | F4 | 无控制台 | 双击 exe / 后台启动 | 无控制台窗口；`MainWindowHandle` 非 ConsoleWindowClass |
 | F5 | 单实例 | 二次启动 | 第二实例静默退出（`already running`） |
@@ -66,7 +66,7 @@ twm 以 release 二进制运行；日志 = `%LOCALAPPDATA%\twm\twm.log`。
 
 | # | 项 | 方法 | 通过标准 |
 |---|---|------|---------|
-| G1 | 分发物清单 | tools/package.ps1 产物检查 | twm.exe + README.md + CONFIG.EXAMPLE.TOML + SHA256SUMS.txt（用户定原则）；tools/ 与 dist/ 不入库 |
+| G1 | 分发物清单 | tools/package.ps1 产物检查 | ttwm.exe + README.md + CONFIG.EXAMPLE.TOML + SHA256SUMS.txt（用户定原则）；tools/ 与 dist/ 不入库 |
 
 ## 报告模板
 

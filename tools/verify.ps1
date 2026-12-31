@@ -8,7 +8,7 @@
 param([Parameter(Mandatory = $true)][string]$Version)
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
-$LogPath = "$env:LOCALAPPDATA\twm\twm.log"
+$LogPath = "$env:LOCALAPPDATA\ttwm\ttwm.log"
 $commit = (git -C $repo rev-parse --short HEAD)
 $L = @()
 $L += "# 验证报告 v$Version"
@@ -24,7 +24,7 @@ if ($testOut -match 'test result: ok\. (\d+) passed') {
 } else {
     $L += "- A1 单测: **FAIL**"
 }
-$buildOut = (& cargo build --release --bin twm 2>&1 | Out-String)
+$buildOut = (& cargo build --release --bin ttwm 2>&1 | Out-String)
 if ($buildOut -match 'Finished') { $L += "- A2 构建: PASS" } else { $L += "- A2 构建: **FAIL**" }
 
 # ---- B. 启动 sanity（日志） ----
@@ -92,9 +92,9 @@ else {
 }
 
 # ---- F4 无控制台 ----
-# MainWindowHandle 非 0 不代表控制台：overlay（twm_overlay）是可见顶层窗，
+# MainWindowHandle 非 0 不代表控制台：overlay（ttwm_overlay）是可见顶层窗，
 # .NET 会把它当"主窗"。判据=该窗 class 是否为 ConsoleWindowClass。
-$p = Get-Process twm -ErrorAction SilentlyContinue | Select-Object -First 1
+$p = Get-Process ttwm -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($p) {
     $mwh = [int64]$p.MainWindowHandle
     if ($mwh -eq 0) {
@@ -119,7 +119,7 @@ public class VCls {
         }
     }
 } else {
-    $L += "- F4: **FAIL** twm 未运行"
+    $L += "- F4: **FAIL** ttwm 未运行"
 }
 
 # ---- 手动项 PENDING ----
