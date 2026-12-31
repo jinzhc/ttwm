@@ -1,0 +1,5 @@
+# 静态链接 CRT（v1.8.2，用户问"同学拿到是否只需解压+运行"时实测发现：
+# MSVC 默认动态链接 VCRUNTIME140.dll，目标机无 VCRedist 则 exe 起不来）。
+# crt-static 后单 exe 零运行时依赖，分发 zip 里的 exe 任意 Win10/11 机器双击即用。
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]
