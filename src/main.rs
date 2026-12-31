@@ -991,6 +991,44 @@ static ALTDRAG: Mutex<Option<(H, i32, i32, i32, i32)>> = Mutex::new(None);
 // newpos = win0 + (cur - grab)，逐事件自校正。增量累加会被首事件坐标
 // 空间误差放大成总偏移（2026-12-31 实测首步 -2396 vs 真实 -153，窗飞邻屏）
 
+// Alt 键自跟踪状态：不信任 GetAsyncKeyState（PowerToys 开着 Move 时用户
+// 真机 Alt+drag 实测到左键按下时 GetAsyncKeyState(Alt)=false，而注入的
+// Alt 为 true——异步键状态链在 PowerToys 键盘钩子介入下不可靠）。
+// 自有 WH_KEYBOARD_LL 钩子晚于 PowerToys 安装 → 链上先被调用 → 即使
+// PowerToys 之后吞掉 Alt 事件，我们也已记录到原始按下/抬起。
+static ALT_DOWN: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn kb_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code != 0 {
+        return CallNextHookEx(None, code, wp, lp);
+    }
+    let msg = (wp.0 as u32) & 0xFFFF;
+    let kbd = *(lp.0 as *mut KBDLLHOOKSTRUCT);
+    if kbd.vkCode == VK_MENU_RAW as u32 {
+        let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let prev = ALT_DOWN.swap(down, Ordering::AcqRel);
+        if prev != down {
+            tlog!("[dbg] alt key {down}");
+        }
+        match msg {
+            WM_KEYDOWN | WM_SYSKEYDOWN => ALT_DOWN.store(true, Ordering::Release),
+            WM_KEYUP | WM_SYSKEYUP => ALT_DOWN.store(false, Ordering::Release),
+            _ => {}
+        }
+        // Alt 键事件放行（不吞：其他应用/系统仍需看到 Alt）
+        return CallNextHookEx(None, code, wp, lp);
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+unsafe fn install_kb_hook() {
+    let Ok(hm) = GetModuleHandleW(PCWSTR::null()) else { return };
+    match SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_ll_cb), Some(HINSTANCE(hm.0)), 0) {
+        Ok(_) => tlog!("[twm] keyboard ll hook installed (Alt tracking)"),
+        Err(e) => tlog!("[twm] keyboard ll hook FAILED: {e}"),
+    }
+}
+
 unsafe fn top_level_under(x: i32, y: i32) -> H {
     let w = WindowFromPoint(POINT { x, y });
     if w.0.is_null() {
@@ -1015,7 +1053,7 @@ unsafe extern "system" fn mouse_ll_cb(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_LBUTTONDOWN => {
             let mut cur = POINT { x: 0, y: 0 };
             let _ = GetCursorPos(&mut cur);
-            let alt = (GetAsyncKeyState(VK_MENU_RAW) as u16 & 0x8000) != 0;
+            let alt = ALT_DOWN.load(Ordering::Acquire);
             let h = top_level_under(cur.x, cur.y);
             let managed = h != 0 && is_managed_h(h);
             // 决定性诊断：每个到达本钩子的左键按下都记一行——若用户
@@ -1316,6 +1354,7 @@ fn main() {
     unsafe {
         install_hooks();
         install_mouse_hook();
+        install_kb_hook();
         install_hotkeys(mhwnd);
 
         // 状态初始化：屏幕列表 + 初始扫描（按空间序登记既有窗口）
