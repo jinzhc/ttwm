@@ -15,7 +15,8 @@ TWM 把它们整齐排布，一眼可监可控。**终端即 agent 本身**：�
 
 ## 现状（过渡方案）
 
-- 在用：GlazeWM + Windows Terminal，白名单只平铺 WT（部署记录见 `install/`）。
+- 在用：**ttwm（自研，v2.0.0）**。GlazeWM 及其 autotile.mjs / install/ 部署
+  文档为历史产物（v2.0.1 清理，git 历史可找回）。
   GlazeWM 默认布局（水平堆叠），无自动顺时针——自研动机之一。
 - 已抛弃：
   - **ELYTerminal**：试用期结束；有「新窗口即最大化」癖好。
