@@ -140,10 +140,11 @@ n=6: 3×2        n=7: 3+3+1         n=9: 3×3
   <16ms 预算可预测；WinEvent 回调与键盘钩子运行在每个前台进程的上下文里，
   内存安全直接关系「会不会冻结整个桌面」；windows-rs 绑定成熟。
   （C++ 控制更细但坑多；Go 写得快但 GC+较大二进制——均不如 Rust 贴合定位。）
-- **链接路线：MSVC + windows-rs**（2026-12-31 拍板）：rustup
-  `stable-x86_64-pc-windows-msvc`（已装）+ VS Build Tools 2022（C++ 工作负载）。
-  GNU+windows-rs 0.101 因 dlltool spawn 问题受阻（见「踩坑」）；纯原生 FFI
-  为零依赖备选（bench 已验证该模式）。
+- **链接路线：MSVC + windows-rs**（2026-12-31 拍板并验证）：rustup
+  `stable-x86_64-pc-windows-msvc` + VS Build Tools 2022 17.14（C++ 工作负载，
+  MSVC 14.44）；windows-rs 0.101 release 构建验证通过（14s）。GNU+windows-rs
+  0.101 因 dlltool spawn 问题受阻（见「踩坑」）；纯原生 FFI 为零依赖备选
+  （bench 已验证该模式）。
 - **事件驱动，零轮询**：SetWinEventHook（CREATE/SHOW/HIDE/REORDER/FOCUS 等）
   + 消息泵。
 - **布局引擎 = 纯函数**：(存活集, 创建序, 工作区) → 槽位矩形；不依赖 Win32，
