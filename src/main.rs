@@ -1,0 +1,698 @@
+//! twm — 轻量高性能 Windows 平铺窗口管理器（入口 / Win32 后端）。
+//! 规格：AGENTS.md v2.1；布局语义全在 `twm::layout`（纯函数，17 单测钉死）。
+//!
+//! 架构：
+//!   SetWinEventHook(SHOW/DESTROY/LOCATIONCHANGE/MOVESIZEEND/FOREGROUND)
+//!     → 事件队列（全局 Mutex）+ PostMessage 唤醒消息窗
+//!     → WM_APP_TICK 时 drain：更新状态（排名序/被管集）→ normalize 脏屏
+//!   normalize：排名 → slots → to_pixels → 幂等跳过未变 → 异步 SetWindowPos
+//!
+//! v1 边界（规格见 AGENTS.md）：
+//!   - 白名单暂硬编码 WT 类名（配置化是下一版）
+//!   - 热键：Win+/ 新终端、Alt+方向 移焦、Alt+Shift+Q 退出；注册失败仅记日志（无 LL 兜底）
+//!   - 最小化/最大化 = 槽位保留（跳过摆位，还原自动回槽）；创建即最大化 = 自动还原入局
+//!   - 跨屏拖动 = 用户主动离场（移出布局，落点浮动）
+//!   - 单实例 = TCP 端口守卫（静默退出第二个实例）
+//!   未做：真全屏（非最大化）特判、拖动分区视觉提示、托盘图标
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HBRUSH, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, VK_DOWN, VK_LEFT, VK_OEM_2, VK_Q,
+    VK_RIGHT, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use twm::layout::{self, WorkArea};
+
+// 原始 FFI：仅此一函数，避开 windows-rs 的 feature/类型摩擦。
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(vk: i32) -> i16;
+}
+
+type H = isize; // 窗口句柄（裸值）
+
+/// isize 裸句柄 -> windows-rs HWND（HWND 字段是 *mut c_void）
+fn hw(h: H) -> HWND {
+    HWND(h as *mut std::ffi::c_void)
+}
+
+/// v1 白名单：Windows Terminal 窗口类（wt.exe 只是启动器）。配置化是下一版。
+const WT_CLASS: &str = "CASCADIA_HOSTING_WINDOW_CLASS";
+const VK_LBUTTON_RAW: i32 = 0x01;
+
+const WM_APP_TICK: u32 = 0x8001; // WM_APP + 1
+
+const HK_LEFT: i32 = 1;
+const HK_RIGHT: i32 = 2;
+const HK_UP: i32 = 3;
+const HK_DOWN: i32 = 4;
+const HK_WIN_SLASH: i32 = 5;
+const HK_QUIT: i32 = 6;
+
+// ---------------------------------------------------------------- 状态
+
+struct MonitorState {
+    mrect: RECT,
+    wa: WorkArea,
+    order: Vec<H>, // 排名序（创建序 + 拖动编辑）
+}
+
+struct State {
+    monitors: Vec<MonitorState>,
+    managed: HashMap<H, usize>,   // hwnd -> 屏索引
+    last_focus: Option<H>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+static QUEUE: Mutex<Vec<(u32, H)>> = Mutex::new(Vec::new());
+static PENDING: AtomicBool = AtomicBool::new(false);
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+thread_local! {
+    static MON_LIST: RefCell<Vec<(RECT, WorkArea)>> = const { RefCell::new(Vec::new()) };
+    static SCAN_LIST: RefCell<Vec<H>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_state(f: impl FnOnce(&mut State)) {
+    if let Ok(mut g) = STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            f(st);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Win32 事件回调
+
+unsafe extern "system" fn win_event_cb(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _dw_event_thread: u32,
+    _dw_ms_time: u32,
+) {
+    if id_object != 0 {
+        return; // 只关心窗口级事件
+    }
+    let h = hwnd.0 as isize;
+    if h == 0 {
+        return;
+    }
+    QUEUE.lock().unwrap().push((event, h));
+    if !PENDING.swap(true, Ordering::AcqRel) {
+        let m = MAIN_HWND.load(Ordering::Acquire);
+        if m != 0 {
+            let _ = PostMessageW(Some(hw(m)), WM_APP_TICK, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn mon_cb(hm: HMONITOR, _dc: HDC, _rect: *mut RECT, _data: LPARAM) -> BOOL {
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    if GetMonitorInfoW(hm, &mut mi).as_bool() {
+        let wa = WorkArea {
+            x: mi.rcWork.left,
+            y: mi.rcWork.top,
+            w: mi.rcWork.right - mi.rcWork.left,
+            h: mi.rcWork.bottom - mi.rcWork.top,
+        };
+        MON_LIST.with(|m| m.borrow_mut().push((mi.rcMonitor, wa)));
+    }
+    BOOL(1)
+}
+
+unsafe extern "system" fn scan_cb(hwnd: HWND, _data: LPARAM) -> BOOL {
+    SCAN_LIST.with(|s| s.borrow_mut().push(hwnd.0 as isize));
+    BOOL(1)
+}
+
+// ---------------------------------------------------------------- 小工具
+
+unsafe fn window_rect(h: H) -> RECT {
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let _ = GetWindowRect(hw(h), &mut rc);
+    rc
+}
+
+unsafe fn window_center(h: H) -> POINT {
+    let rc = window_rect(h);
+    POINT {
+        x: rc.left + (rc.right - rc.left) / 2,
+        y: rc.top + (rc.bottom - rc.top) / 2,
+    }
+}
+
+unsafe fn win_title(h: H) -> String {
+    let mut buf = [0u16; 128];
+    let n = GetWindowTextW(hw(h), &mut buf);
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize]).chars().take(40).collect()
+    } else {
+        String::new()
+    }
+}
+
+unsafe fn class_of(h: H) -> String {
+    let mut buf = [0u16; 256];
+    let n = GetClassNameW(hw(h), &mut buf);
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        String::new()
+    }
+}
+
+/// 白名单 + 顶层判定（v1：硬编码 WT 类名）
+unsafe fn is_whitelist_top_level(h: H) -> bool {
+    if GetWindow(hw(h), GW_OWNER).map_or(false, |o| o.0 as isize != 0) {
+        return false; // 有 owner = 非顶层
+    }
+    class_of(h) == WT_CLASS
+}
+
+unsafe fn monitor_index_of(st: &State, h: H) -> usize {
+    let c = window_center(h);
+    monitor_index_of_point(st, c)
+}
+
+unsafe fn monitor_index_of_point(st: &State, c: POINT) -> usize {
+    let hm = MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    if GetMonitorInfoW(hm, &mut mi).as_bool() {
+        for (i, m) in st.monitors.iter().enumerate() {
+            if mi.rcMonitor.left == m.mrect.left
+                && mi.rcMonitor.top == m.mrect.top
+                && mi.rcMonitor.right == m.mrect.right
+                && mi.rcMonitor.bottom == m.mrect.bottom
+            {
+                return i;
+            }
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- 布局核心
+
+/// 对一屏做规范化摆位：自愈幂等（比对实际矩形而非记忆）+ 异步 + 跳过临时离开者。
+unsafe fn normalize(st: &mut State, mi: usize) {
+    let Some(mon) = st.monitors.get_mut(mi) else { return };
+    let n = mon.order.len();
+    if n == 0 {
+        return;
+    }
+    let rects = layout::to_pixels(&layout::slots(n), &mon.wa);
+    // 左键按住 = 用户正在拖动：不与用户抢摆位，等 MOVESIZEEND 统一处理
+    let lmb_down = (GetAsyncKeyState(VK_LBUTTON_RAW) as u16 & 0x8000) != 0;
+    for (i, &h) in mon.order.iter().enumerate() {
+        let hwnd = hw(h);
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            continue; // 槽位保留：不摆 iconic/zoomed/不可见窗口
+        }
+        let r = rects[i];
+        let cur = window_rect(h);
+        if cur.left == r.x
+            && cur.top == r.y
+            && (cur.right - cur.left) == r.w
+            && (cur.bottom - cur.top) == r.h
+        {
+            continue; // 实际已在位
+        }
+        if lmb_down {
+            continue;
+        }
+        if let Err(e) = SetWindowPos(
+            hwnd,
+            None,
+            r.x,
+            r.y,
+            r.w,
+            r.h,
+            SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE,
+        ) {
+            eprintln!("[twm] SetWindowPos {h:#X} failed: {e}");
+        }
+    }
+}
+
+fn normalize_all(st: &mut State) {
+    for mi in 0..st.monitors.len() {
+        // normalize 需要 unsafe（Win32 调用），循环体单独包裹
+        unsafe { normalize(st, mi) };
+    }
+}
+
+// ---------------------------------------------------------------- 事件处理
+
+unsafe fn manage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
+    let mi = monitor_index_of(st, h);
+    st.monitors[mi].order.push(h);
+    st.managed.insert(h, mi);
+    dirty.push(mi);
+    let zoomed = IsZoomed(hw(h)).as_bool();
+    if zoomed {
+        // 创建即最大化（ELY 前科）：自动还原收进布局
+        let _ = ShowWindow(hw(h), SW_RESTORE);
+    }
+    println!(
+        "[twm] manage {h:#X} '{}' (monitor #{mi}{})",
+        win_title(h),
+        if zoomed { ", was-maximized->restore" } else { "" }
+    );
+}
+
+unsafe fn unmanage(st: &mut State, h: H, dirty: &mut Vec<usize>) {
+    if let Some(mi) = st.managed.remove(&h) {
+        st.monitors[mi].order.retain(|x| *x != h);
+        dirty.push(mi);
+        println!("[twm] unmanage {h:#X} '{}'（回缩重排）", win_title(h));
+    }
+}
+
+unsafe fn handle_drag_end(st: &mut State, h: H, mi: usize, dirty: &mut Vec<usize>) {
+    let mi_now = monitor_index_of(st, h);
+    if mi_now != mi {
+        // 跨屏拖动：用户主动离场——移出旧屏排名，落点保持浮动
+        println!("[twm] drag off-monitor: {h:#X} released（留在落点浮动）");
+        unmanage(st, h, dirty);
+        return;
+    }
+    let n = st.monitors[mi].order.len();
+    let rects = layout::to_pixels(&layout::slots(n), &st.monitors[mi].wa);
+    let c = window_center(h);
+    let mut best: Option<(usize, i64)> = None;
+    for (i, r) in rects.iter().enumerate() {
+        let rx = r.x + r.w / 2;
+        let ry = r.y + r.h / 2;
+        let dx = (c.x - rx) as i64;
+        let dy = (c.y - ry) as i64;
+        let d = dx * dx + dy * dy;
+        if best.map_or(true, |(_, bd)| d < bd) {
+            best = Some((i, d));
+        }
+    }
+    if let Some((target, _)) = best {
+        if let Some(cur) = st.monitors[mi].order.iter().position(|x| *x == h) {
+            if target != cur {
+                layout::move_to_rank(&mut st.monitors[mi].order, cur, target);
+                println!("[twm] drag rank {cur} -> {target}");
+            }
+        }
+    }
+    dirty.push(mi); // 不论排名是否变化都 normalize（把拖偏的吸附回槽位）
+}
+
+unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
+    match ev {
+        EVENT_OBJECT_SHOW => {
+            if !st.managed.contains_key(&h) {
+                if is_whitelist_top_level(h) {
+                    manage(st, h, dirty);
+                }
+            } else {
+                if let Some(&mi) = st.managed.get(&h) {
+                    dirty.push(mi);
+                }
+            }
+        }
+        EVENT_OBJECT_DESTROY => {
+            unmanage(st, h, dirty);
+        }
+        EVENT_OBJECT_LOCATIONCHANGE => {
+            if let Some(&mi) = st.managed.get(&h) {
+                dirty.push(mi);
+            }
+        }
+        EVENT_SYSTEM_MOVESIZEEND => {
+            if let Some(&mi) = st.managed.get(&h) {
+                handle_drag_end(st, h, mi, dirty);
+            } else {
+                // 非白名单窗口的拖动也会释放 LMB 抑制：全刷一遍（幂等，便宜）
+                for i in 0..st.monitors.len() {
+                    dirty.push(i);
+                }
+            }
+        }
+        EVENT_SYSTEM_FOREGROUND => {
+            if st.managed.contains_key(&h) {
+                st.last_focus = Some(h);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn drain() {
+    let events: Vec<(u32, H)> = {
+        let mut q = QUEUE.lock().unwrap();
+        std::mem::take(&mut *q)
+    };
+    PENDING.store(false, Ordering::Release);
+    let mut g = STATE.lock().unwrap();
+    let Some(st) = g.as_mut() else { return };
+    let mut dirty: Vec<usize> = Vec::new();
+    for (ev, h) in events {
+        unsafe { handle_event(st, ev, h, &mut dirty) };
+    }
+    dirty.sort_unstable();
+    dirty.dedup();
+    for mi in dirty {
+        unsafe { normalize(st, mi) };
+    }
+}
+
+// ---------------------------------------------------------------- 屏幕管理
+
+unsafe fn build_monitors(st: &mut State) {
+    MON_LIST.with(|m| m.borrow_mut().clear());
+    let _ = EnumDisplayMonitors(None, None, Some(mon_cb), LPARAM(0));
+    let list = MON_LIST.with(|m| m.borrow().clone());
+    if list.is_empty() {
+        return;
+    }
+    // 保留旧排名序，按窗口中心重assign到新屏
+    let old: Vec<MonitorState> = std::mem::take(&mut st.monitors);
+    st.monitors = list
+        .into_iter()
+        .map(|(mrect, wa)| MonitorState {
+            mrect,
+            wa,
+            order: Vec::new(),
+        })
+        .collect();
+    st.managed.clear();
+    for om in &old {
+        for &h in &om.order {
+            if IsWindow(Some(hw(h))).as_bool() {
+                let mi = monitor_index_of(st, h);
+                st.monitors[mi].order.push(h);
+                st.managed.insert(h, mi);
+            }
+        }
+    }
+    normalize_all(st);
+}
+
+// ---------------------------------------------------------------- 焦点移动
+
+unsafe fn set_foreground(target: H) {
+    let fg = GetForegroundWindow();
+    let mut pid = 0u32;
+    let fg_tid = GetWindowThreadProcessId(fg, Some(&mut pid));
+    let our_tid = GetCurrentThreadId();
+    if pid != 0 {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+    let attached = fg_tid != our_tid && AttachThreadInput(our_tid, fg_tid, true).as_bool();
+    let _ = SetForegroundWindow(hw(target));
+    if attached {
+        let _ = AttachThreadInput(our_tid, fg_tid, false);
+    }
+}
+
+unsafe fn move_focus(st: &mut State, dir: (i32, i32)) {
+    if st.monitors.is_empty() {
+        return;
+    }
+    let fg_h = GetForegroundWindow().0 as isize;
+    let mi = st
+        .last_focus
+        .and_then(|h| st.managed.get(&h).copied())
+        .or_else(|| st.managed.get(&fg_h).copied())
+        .unwrap_or(0)
+        .min(st.monitors.len() - 1);
+    let order = st.monitors[mi].order.clone();
+    if order.is_empty() {
+        return;
+    }
+    let visible = |h: &H| IsWindowVisible(hw(*h)).as_bool() && !IsIconic(hw(*h)).as_bool();
+    let origin = order
+        .iter()
+        .copied()
+        .find(|h| Some(*h) == st.last_focus && visible(&h))
+        .or_else(|| order.iter().copied().find(|h| visible(h)))
+        .unwrap_or(order[0]);
+    let oc = window_center(origin);
+    let (dirx, diry) = dir;
+    let mut best: Option<(H, i64)> = None;
+    for &h in &order {
+        if h == origin || !visible(&h) {
+            continue;
+        }
+        let c = window_center(h);
+        let dx = c.x - oc.x;
+        let dy = c.y - oc.y;
+        let pri = dx * dirx + dy * diry;
+        if pri <= 0 {
+            continue;
+        }
+        let perp = if diry == 0 { dy.abs() } else { dx.abs() };
+        let score = pri as i64 + 2 * perp as i64;
+        if best.map_or(true, |(_, b)| score < b) {
+            best = Some((h, score));
+        }
+    }
+    if let Some((target, _)) = best {
+        set_foreground(target);
+        println!("[twm] focus -> {target:#X} '{}'", win_title(target));
+    }
+}
+
+// ---------------------------------------------------------------- 热键 / 新终端
+
+unsafe fn spawn_wt() {
+    match Command::new("wt.exe").spawn() {
+        Ok(_) => println!("[twm] Win+/ -> wt.exe spawned"),
+        Err(e) => eprintln!("[twm] spawn wt.exe failed: {e}"),
+    }
+}
+
+unsafe fn install_hotkeys(mhwnd: HWND) {
+    let regs = [
+        (HK_LEFT, MOD_ALT | MOD_NOREPEAT, VK_LEFT),
+        (HK_RIGHT, MOD_ALT | MOD_NOREPEAT, VK_RIGHT),
+        (HK_UP, MOD_ALT | MOD_NOREPEAT, VK_UP),
+        (HK_DOWN, MOD_ALT | MOD_NOREPEAT, VK_DOWN),
+        (HK_WIN_SLASH, MOD_WIN | MOD_NOREPEAT, VK_OEM_2),
+        (HK_QUIT, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, VK_Q),
+    ];
+    for (id, mods, vk) in regs {
+        let ok = RegisterHotKey(Some(mhwnd), id, mods, vk.0 as u32).is_ok();
+        println!("[twm] hotkey id={id} mods={mods:?} vk={vk:?} -> {}", if ok { "OK" } else { "FAILED" });
+    }
+}
+
+unsafe fn install_hooks() {
+    let events = [
+        EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_SYSTEM_MOVESIZEEND,
+        EVENT_SYSTEM_FOREGROUND,
+    ];
+    for ev in events {
+        // 0 = WINEVENT_OUTOFCONTEXT（0.101 未导出该常量，用字面值）
+        let _hook = SetWinEventHook(ev, ev, None, Some(win_event_cb), 0, 0, 0);
+        println!("[twm] hook {ev:#x} installed");
+    }
+}
+
+// ---------------------------------------------------------------- 消息窗 / 主循环
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_TICK => {
+            drain();
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            match wp.0 as i32 {
+                HK_QUIT => PostQuitMessage(0),
+                HK_WIN_SLASH => spawn_wt(),
+                id => {
+                    let dir = match id {
+                        HK_LEFT => (-1i32, 0),
+                        HK_RIGHT => (1, 0),
+                        HK_UP => (0, -1),
+                        HK_DOWN => (0, 1),
+                        _ => (0, 0),
+                    };
+                    if dir != (0, 0) {
+                        with_state(|st| move_focus(st, dir));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            with_state(|st| build_monitors(st));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe fn create_msg_window() -> Option<HWND> {
+    let class_name: Vec<u16> = "twm_msg_window\0".encode_utf16().collect();
+    let hm = GetModuleHandleW(PCWSTR::null()).ok()?;
+    let hinst = HINSTANCE(hm.0);
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: WNDCLASS_STYLES(0),
+        lpfnWndProc: Some(wnd_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: HICON::default(),
+        hCursor: HCURSOR::default(),
+        hbrBackground: HBRUSH::default(),
+        lpszMenuName: PCWSTR::null(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        hIconSm: HICON::default(),
+    };
+    RegisterClassExW(&wc);
+    CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR::null(),
+        WINDOW_STYLE(0),
+        0,
+        0,
+        0,
+        0,
+        None, // hwndparent
+        None, // hmenu
+        Some(hinst),
+        None, // lpparam
+    )
+    .ok()
+}
+
+fn main() {
+    println!("[twm] starting...");
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // 单实例：TCP 端口守卫（绑定成功 = 首个实例；守卫随进程存活）
+    let _instance_guard = match TcpListener::bind("127.0.0.1:47654") {
+        Ok(l) => l,
+        Err(_) => {
+            println!("[twm] already running; exit");
+            return;
+        }
+    };
+
+    let Some(mhwnd) = (unsafe { create_msg_window() }) else {
+        eprintln!("[twm] FATAL: message window creation failed");
+        return;
+    };
+    MAIN_HWND.store(mhwnd.0 as isize, Ordering::Release);
+
+    unsafe {
+        install_hooks();
+        install_hotkeys(mhwnd);
+
+        // 状态初始化：屏幕列表 + 初始扫描（按空间序登记既有窗口）
+        let mut g = STATE.lock().unwrap();
+        let st = g.insert(State {
+            monitors: Vec::new(),
+            managed: HashMap::new(),
+            last_focus: None,
+        });
+        build_monitors(st);
+        SCAN_LIST.with(|s| s.borrow_mut().clear());
+        let _ = EnumWindows(Some(scan_cb), LPARAM(0));
+        let mut found = SCAN_LIST.with(|s| s.borrow().clone());
+        found.retain(|h| is_whitelist_top_level(*h));
+        found.sort_by_key(|h| {
+            let rc = window_rect(*h);
+            (rc.top, rc.left)
+        });
+        let mut dirty: Vec<usize> = Vec::new();
+        for h in found {
+            let mi = monitor_index_of(st, h);
+            st.monitors[mi].order.push(h);
+            st.managed.insert(h, mi);
+            dirty.push(mi);
+        }
+        dirty.sort_unstable();
+        dirty.dedup();
+        for mi in dirty {
+            normalize(st, mi);
+        }
+        println!(
+            "[twm] init: {} monitor(s), {} managed window(s)",
+            st.monitors.len(),
+            st.managed.len()
+        );
+    }
+
+    println!("[twm] ready. Win+/ 新终端 | Alt+方向 移焦 | 拖动重排 | Alt+Shift+Q 退出");
+
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 == 0 || r.0 == -1 {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            let _ = DispatchMessageW(&msg);
+        }
+    }
+    println!("[twm] bye.");
+}

@@ -245,6 +245,25 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|a| a == "--rects") {
+        for h in list_wt_windows() {
+            let mut rc = RECT::default();
+            unsafe {
+                GetWindowRect(h, &mut rc);
+            }
+            println!(
+                "{h:#X}  [{},{}]-[{},{}]  {}x{}  \"{}\"",
+                rc.left,
+                rc.top,
+                rc.right,
+                rc.bottom,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                window_title(h)
+            );
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--close") {
         let mut closed = 0;
         for h in list_wt_windows() {
