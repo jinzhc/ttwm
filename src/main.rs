@@ -45,6 +45,10 @@ use windows::Win32::Graphics::Gdi::{
     FillRect, GetMonitorInfoW, HBRUSH, HDC, HMONITOR, InvalidateRect, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT, UpdateWindow,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_ALL_ACCESS, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
+};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
@@ -115,6 +119,7 @@ const WM_TRAY: u32 = 0x8003; // 托盘回调（uCallbackMessage）
 const TRAY_ID: u32 = 1;
 const MENU_LOG: u32 = 101;
 const MENU_EXIT: u32 = 100;
+const MENU_AUTOSTART: u32 = 102;
 
 const HK_LEFT: i32 = 1;
 const HK_RIGHT: i32 = 2;
@@ -918,11 +923,70 @@ unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let Ok(menu) = CreatePopupMenu() else { return };
     let t_log = widen("打开日志");
     let t_exit = widen("退出");
+    let t_auto = widen("开机自启");
     let _ = AppendMenuW(menu, MF_STRING, MENU_LOG as usize, PCWSTR(t_log.as_ptr()));
+    let on = unsafe { autostart_is_on() };
+    let auto_flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, auto_flags, MENU_AUTOSTART as usize, PCWSTR(t_auto.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, PCWSTR(t_exit.as_ptr()));
     let _ = SetForegroundWindow(hwnd);
     let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, None, hwnd, None);
     let _ = DestroyMenu(menu);
+}
+
+// ---------------------------------------------------------------- 开机自启
+// v1.5.4：托盘"开机自启"勾选项。HKCU\...\CurrentVersion\Run 值名 twm =
+// 带引号 exe 路径；per-user、免管理员。任务计划程序路线非提权被拒
+// （AGENTS.md），故选 Run 键。勾选状态每次开菜单时现查。
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+unsafe fn open_run_key() -> Option<HKEY> {
+    let key = widen(RUN_KEY);
+    let mut hkey = HKEY::default();
+    let r = RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        PCWSTR(key.as_ptr()),
+        None,
+        KEY_ALL_ACCESS,
+        &mut hkey,
+    );
+    if r.is_ok() {
+        Some(hkey)
+    } else {
+        None
+    }
+}
+
+unsafe fn autostart_is_on() -> bool {
+    let Some(hkey) = open_run_key() else { return false };
+    let name = widen("twm");
+    let mut size: u32 = 0;
+    let r = RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, None, None, Some(&mut size));
+    let on = r.is_ok() && size > 0;
+    let _ = RegCloseKey(hkey);
+    on
+}
+
+unsafe fn autostart_set(on: bool) -> bool {
+    let Some(hkey) = open_run_key() else { return false };
+    let name = widen("twm");
+    let ok = if on {
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let quoted = format!("\"{}\"", exe.to_string_lossy());
+                let v: Vec<u16> = quoted.encode_utf16().collect();
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+                RegSetValueExW(hkey, PCWSTR(name.as_ptr()), None, REG_SZ, Some(bytes)).is_ok()
+            }
+            Err(_) => false,
+        }
+    } else {
+        RegDeleteValueW(hkey, PCWSTR(name.as_ptr())).is_ok()
+    };
+    let _ = RegCloseKey(hkey);
+    ok
 }
 
 unsafe fn set_foreground(target: H) {
@@ -1086,6 +1150,11 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             // 托盘菜单命令（低字 = id）
             match wp.0 as u32 & 0xFFFF {
                 MENU_EXIT => PostQuitMessage(0),
+                MENU_AUTOSTART => {
+                    let on = unsafe { autostart_is_on() };
+                    let ok = unsafe { autostart_set(!on) };
+                    tlog!("[twm] autostart -> {} (ok={})", !on, ok);
+                }
                 MENU_LOG => {
                     let _ = Command::new("notepad").arg(log_path()).spawn();
                 }
