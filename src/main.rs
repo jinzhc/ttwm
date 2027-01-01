@@ -1425,6 +1425,16 @@ fn main() {
     // v1.8.1：--dump-default-config <path> 写默认配置模板（打包脚本生成
     // CONFIG.EXAMPLE 用，避免示例与代码默认值漂移）；写完即退
     let args: Vec<String> = std::env::args().collect();
+    // --version：版本戳速览（打印即退，不进主循环、不占单实例守卫；
+    // windows subsystem 下无控制台时写 stdout 失败静默忽略，绝不 panic）
+    if args.iter().any(|a| a == "--version") {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stdout(),
+            "ttwm v{TTWM_VERSION} (commit {TTWM_COMMIT})"
+        );
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--dump-default-config") {
         if let Some(path) = args.get(pos + 1) {
             let _ = std::fs::write(path, config::default_toml());
