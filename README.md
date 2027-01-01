@@ -185,8 +185,10 @@ Matching rules:
 
 The tray menu's "Start at login" checkbox = writes HKCU
 `...\CurrentVersion\Run` (per-user, no admin). **Takes effect at next logon**;
-the value stores the exe's absolute path at toggle time — move the exe and
-re-toggle.
+the value stores the exe's absolute path. **It follows you**: run a newer
+version from another location (e.g. a freshly unzipped release) and ttwm
+rewrites the path at startup — autostart always runs the version you're
+actually using, no re-toggling needed.
 
 ## Distribution
 

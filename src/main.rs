@@ -1136,6 +1136,65 @@ unsafe fn autostart_set(on: bool) -> bool {
     ok
 }
 
+/// 读 Run 键原始值（可能带引号）；None = 值不存在（= 从未勾选自启）
+unsafe fn autostart_get_raw() -> Option<String> {
+    let hkey = open_run_key()?;
+    let name = widen("ttwm");
+    let mut size: u32 = 0;
+    let r = RegQueryValueExW(hkey, PCWSTR(name.as_ptr()), None, None, None, Some(&mut size));
+    if !r.is_ok() || size == 0 {
+        let _ = RegCloseKey(hkey);
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let r = RegQueryValueExW(
+        hkey,
+        PCWSTR(name.as_ptr()),
+        None,
+        None,
+        Some(buf.as_mut_ptr()),
+        Some(&mut size),
+    );
+    let _ = RegCloseKey(hkey);
+    if !r.is_ok() {
+        return None;
+    }
+    let words = (size as usize).min(buf.len()) / 2;
+    let u16s: Vec<u16> = buf[..words * 2]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Some(
+        String::from_utf16_lossy(&u16s)
+            .trim_end_matches('\0')
+            .to_string(),
+    )
+}
+
+/// Run 值（原始、可能带引号）与 exe 路径比对：去引号 + 大小写不敏感
+/// （Windows 路径语义）。纯函数，单测覆盖。
+fn run_value_matches(raw: &str, exe_path: &str) -> bool {
+    raw.trim().trim_matches('"').eq_ignore_ascii_case(exe_path)
+}
+
+/// 自启自愈合（2027-01-01 分发场景修复）：Run 值存在（= 用户曾勾选自启）
+/// 且与当前 exe 路径不一致（= 用户解压了新版本到新位置并运行）→ 改写为当前
+/// 路径。否则重启后自启仍跑旧版本；旧目录被清理则自启静默失效。
+/// Run 值不存在（从未勾选/已取消）→ 不创建，尊重用户意图。
+unsafe fn autostart_self_heal() {
+    let Some(raw) = autostart_get_raw() else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe_str = exe.to_string_lossy().to_string();
+    if run_value_matches(&raw, &exe_str) {
+        return; // 已一致，no-op（日常启动零成本）
+    }
+    if autostart_set(true) {
+        tlog!("[ttwm] autostart path healed: {raw} -> \"{exe_str}\"");
+    } else {
+        tlog!("[ttwm] autostart self-heal FAILED (registry write refused)");
+    }
+}
+
 // ---------------------------------------------------------------- 热键 / 新终端
 
 unsafe fn spawn_wt() {
@@ -1368,6 +1427,10 @@ fn main() {
         }
     };
 
+    // 自启自愈合：解压新版到新位置运行后，Run 值自动跟随当前 exe
+    // （仅首个实例执行；详见 autostart_self_heal 注释）
+    unsafe { autostart_self_heal() };
+
     let Some(mhwnd) = (unsafe { create_msg_window() }) else {
         tlog!("[ttwm] FATAL: message window creation failed");
         return;
@@ -1513,6 +1576,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_value_match() {
+        // Run 值带引号（写入格式）= 一致
+        assert!(run_value_matches("\"D:\\a\\ttwm.exe\"", "D:\\a\\ttwm.exe"));
+        // 无引号也认
+        assert!(run_value_matches("D:\\a\\ttwm.exe", "D:\\a\\ttwm.exe"));
+        // 大小写不敏感（Windows 路径语义）
+        assert!(run_value_matches("\"d:\\A\\ttwm.exe\"", "D:\\a\\ttwm.exe"));
+        // 路径不同 = 需自愈
+        assert!(!run_value_matches("\"D:\\b\\ttwm.exe\"", "D:\\a\\ttwm.exe"));
+        // 空值不匹配
+        assert!(!run_value_matches("", "D:\\a\\ttwm.exe"));
+    }
 
     #[test]
     fn zh_hans_detection() {
