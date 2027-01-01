@@ -1,5 +1,8 @@
 # ttwm — 轻量 Windows 平铺窗口管理器
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/jinzhc/ttwm)](https://github.com/jinzhc/ttwm/releases)
+
 > **ttwm** — a tiny tiling window manager for Windows, built for AI coding agent terminals. Single self-contained exe, zero dependencies.
 
 **中文** | [English](README.md)
