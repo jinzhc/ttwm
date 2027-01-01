@@ -23,7 +23,7 @@ everywhere.** Tiny, fast, quiet, principled.
   **no app can erase it, screen edges can't clip it, and it follows focus
   changes in real time** (including event-race self-healing). Finding focus
   in a 3×3 grid costs zero effort.
-- **A 451KB single exe is the whole thing**: no installer, no runtime (CRT
+- **A ~450KB single exe is the whole thing**: no installer, no runtime (CRT
   statically linked — no VCRedist / .NET / anything), no admin. Copy it to any
   Win10/11 machine, unzip, double-click, done — smaller than a compressed
   photo on your phone.
