@@ -145,6 +145,20 @@ fn ui_str(zh: &'static str, en: &'static str) -> &'static str {
     }
 }
 
+// UI 字符串表（全部经单测钉死：错字/语言放反/漏翻 = 测试红）
+fn t_log() -> &'static str {
+    ui_str("打开日志", "Open log")
+}
+fn t_exit() -> &'static str {
+    ui_str("退出", "Exit")
+}
+fn t_auto() -> &'static str {
+    ui_str("开机自启", "Start at login")
+}
+fn t_tip() -> &'static str {
+    ui_str("轻量平铺窗口管理器", "tiny tiling WM")
+}
+
 type H = isize; // 窗口句柄（裸值）
 
 /// isize 裸句柄 -> windows-rs HWND（HWND 字段是 *mut c_void）
@@ -1030,7 +1044,7 @@ unsafe fn add_tray_icon(mhwnd: HWND) {
     };
     let tip = widen(&format!(
         "ttwm v{TTWM_VERSION} ({TTWM_COMMIT}) · {}",
-        ui_str("轻量平铺窗口管理器", "tiny tiling WM")
+        t_tip()
     ));
     for (i, &c) in tip.iter().enumerate().take(nid.szTip.len()) {
         nid.szTip[i] = c;
@@ -1068,9 +1082,9 @@ unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let t_ver = widen(&format!("ttwm v{TTWM_VERSION} ({TTWM_COMMIT})"));
     let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(t_ver.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let t_log = widen(ui_str("打开日志", "Open log"));
-    let t_exit = widen(ui_str("退出", "Exit"));
-    let t_auto = widen(ui_str("开机自启", "Start at login"));
+    let t_log = widen(t_log());
+    let t_exit = widen(t_exit());
+    let t_auto = widen(t_auto());
     let _ = AppendMenuW(menu, MF_STRING, MENU_LOG as usize, PCWSTR(t_log.as_ptr()));
     let on = unsafe { autostart_is_on() };
     let auto_flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -1576,6 +1590,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_strings_bilingual() {
+        // 字符串表钉死：两种语言下每个 UI 串的确切内容（错字/放反/漏翻 = 红）
+        UI_ZH.store(true, Ordering::Relaxed);
+        assert_eq!(t_log(), "打开日志");
+        assert_eq!(t_exit(), "退出");
+        assert_eq!(t_auto(), "开机自启");
+        assert_eq!(t_tip(), "轻量平铺窗口管理器");
+        UI_ZH.store(false, Ordering::Relaxed);
+        assert_eq!(t_log(), "Open log");
+        assert_eq!(t_exit(), "Exit");
+        assert_eq!(t_auto(), "Start at login");
+        assert_eq!(t_tip(), "tiny tiling WM");
+    }
 
     #[test]
     fn run_value_match() {
