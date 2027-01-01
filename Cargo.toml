@@ -1,6 +1,6 @@
 [package]
 name = "ttwm"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 
 # 用户面向二进制名 = 包名（ttwm.exe / 进程 ttwm）；v2.0.0 品牌改名 twm→ttwm。

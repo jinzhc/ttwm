@@ -97,7 +97,10 @@ fn log_write(msg: String) {
     }
     if let Some(f) = g.as_mut() {
         use std::io::Write;
-        let _ = writeln!(f, "{msg}");
+        // 单调时钟时间戳（启动以来毫秒）：取证必需（tick 间隔/事件时序全靠它，
+        // 2027-01-01 教训：无时间戳的日志无法区分"静止 5 秒"与"tick 饿死"）
+        let ms = unsafe { GetTickCount64() };
+        let _ = writeln!(f, "[+{:>8}.{:03}s] {msg}", ms / 1000, ms % 1000);
         let _ = f.flush();
     }
 }
@@ -106,10 +109,14 @@ macro_rules! tlog {
     ($($arg:tt)*) => { log_write(format!($($arg)*)) };
 }
 
-// 原始 FFI：仅此一函数，避开 windows-rs 的 feature/类型摩擦。
+// 原始 FFI：仅这两函数，避开 windows-rs 的 feature/类型摩擦。
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetAsyncKeyState(vk: i32) -> i16;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetTickCount64() -> u64;
 }
 
 type H = isize; // 窗口句柄（裸值）
@@ -163,6 +170,12 @@ struct State {
     // 拖动预览：正在被拖的窗口（MOVESIZESTART..END 之间）；drain 尾部据此
     // 把 overlay 切成"落点分区半透明高亮"模式（用户放手前看得见去向）
     drag_preview: Option<H>,
+    // 视觉拖拽修复（2027-01-01 用户实测根因）：WT 等 XAML 标题栏拖拽期间只
+    // 移动视觉层——HWND 原地不动，GetWindowRect/LOCATIONCHANGE 全盲（实测：
+    // 拖 7 秒 HWND 纹丝不动，松手一次性提交到光标位）。故预览不能读 HWND
+    // 矩形：拖拽起手记录 (hwnd, 光标-窗口中心) 偏移，期间用"光标-偏移"推算
+    // 视觉位置（= 松手提交位，精确一致）。普通拖拽应用窗口跟手 1:1，两式等价。
+    drag_offset: Option<(H, i32, i32)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -590,6 +603,7 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
         EVENT_OBJECT_DESTROY => {
             if st.drag_preview == Some(h) {
                 st.drag_preview = None;
+                st.drag_offset = None;
             }
             unmanage(st, h, dirty);
         }
@@ -616,14 +630,19 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
             // 被管窗开始拖/缩 → 进预览模式（overlay 切高亮落点分区）
             if st.managed.contains_key(&h) {
                 st.drag_preview = Some(h);
-                // 预览跟踪定时器：WT 自定义标题栏拖拽不产生 LOCATIONCHANGE
-                // WinEvent（实测拖全程零事件），预览刷新靠 100ms 定时器主动
-                // 重算（2026-12-31 用户实测 F1 绿罩不跟手根因）
-                SetTimer(Some(hw(MAIN_HWND.load(Ordering::Acquire))), 2, 100, None);
+                // 视觉拖拽修复：起手记录 光标-窗口中心 偏移（此刻两者皆真实）
+                let mut cp = POINT { x: 0, y: 0 };
+                let _ = GetCursorPos(&mut cp);
+                let wc = window_center(h);
+                st.drag_offset = Some((h, cp.x - wc.x, cp.y - wc.y));
+                // 预览跟踪定时器：视觉拖拽期间无 LOCATIONCHANGE 可依赖
+                // （HWND 不动），50ms 主动重算（20Hz，drain 极廉价）
+                SetTimer(Some(hw(MAIN_HWND.load(Ordering::Acquire))), 2, 50, None);
             }
         }
         EVENT_SYSTEM_MOVESIZEEND => {
             st.drag_preview = None; // 先退预览，再判落点
+            st.drag_offset = None;
             KillTimer(Some(hw(MAIN_HWND.load(Ordering::Acquire))), 2);
             if let Some(&mi) = st.managed.get(&h) {
                 handle_drag_end(st, h, mi, dirty);
@@ -672,7 +691,21 @@ fn drain() {
             let n = st.monitors[mi].order.len();
             if n > 0 {
                 let rects = layout::to_pixels(&layout::slots(n), &st.monitors[mi].wa);
-                let c = unsafe { window_center(p) };
+                // 视觉拖拽修复：用"光标-起手偏移"推算窗口视觉位置（WT 拖拽
+                // 期间 HWND 不动，读它必冻结；松手提交位 = 此推算位，精确一致）
+                let c = unsafe {
+                    match st.drag_offset {
+                        Some((dh, ox, oy)) if dh == p => {
+                            let mut cp = POINT { x: 0, y: 0 };
+                            let _ = GetCursorPos(&mut cp);
+                            POINT {
+                                x: cp.x - ox,
+                                y: cp.y - oy,
+                            }
+                        }
+                        _ => window_center(p),
+                    }
+                };
                 if unsafe { monitor_index_of_point(st, c) } == mi {
                     let mut best: Option<(usize, i64)> = None;
                     for (i, r) in rects.iter().enumerate() {
@@ -808,8 +841,24 @@ unsafe fn paint_overlay(hwnd: HWND) {
     let _ = GetClientRect(hwnd, &mut rc);
     let green = CreateSolidBrush(COLORREF(0x0076E600)); // #00e676
     if OV_MODE.load(Ordering::Acquire) == 1 {
-        // 拖动预览：落点分区整块高亮（透明度由 overlay 层 alpha=90 控制）
-        let _ = FillRect(hdc, &rc, green);
+        // 拖动预览 = 落点跑马灯：10px 亮绿边框，内部 colorkey 黑（全透明）。
+        // 不用整块填充：被拖窗矩形 ≥ 分区矩形（帧校准外扩 ~12px/边），填充
+        // 全被窗盖住，只剩顶层绿洗=「窗口变绿」——2026-12-31 用户实测反馈
+        // 「绿罩只在被拖窗上、落点区没绿罩」的根因。边框画在最上层，压窗边
+        // 也可见，跨分区时跑马灯跳位 = 落点指示。
+        let black = CreateSolidBrush(COLORREF(0x000000));
+        let _ = FillRect(hdc, &rc, black);
+        const T: i32 = 10;
+        let bands = [
+            RECT { left: rc.left, top: rc.top, right: rc.right, bottom: (rc.top + T).min(rc.bottom) },
+            RECT { left: rc.left, top: (rc.bottom - T).max(rc.top), right: rc.right, bottom: rc.bottom },
+            RECT { left: rc.left, top: rc.top, right: (rc.left + T).min(rc.right), bottom: rc.bottom },
+            RECT { left: (rc.right - T).max(rc.left), top: rc.top, right: rc.right, bottom: rc.bottom },
+        ];
+        for r in bands {
+            let _ = FillRect(hdc, &r, green);
+        }
+        let _ = DeleteObject(black.into());
     } else {
         // 焦点环：绿底 + 2px 内缩黑心（黑 = colorkey 全透明）
         let black = CreateSolidBrush(COLORREF(0x000000));
@@ -845,7 +894,8 @@ unsafe fn set_overlay(mode: i32, x: i32, y: i32, w: i32, h: i32) {
         *last = Some(key);
     }
     if cur_mode != mode {
-        let alpha = if mode == 0 { 255u8 } else { 90u8 };
+        // mode1 跑马灯要醒目（用户要"看得见落点"）：alpha 230；mode0 焦点环 255
+        let alpha = if mode == 0 { 255u8 } else { 230u8 };
         let _ = SetLayeredWindowAttributes(
             hw(ov),
             COLORREF(0x000000),
@@ -1358,6 +1408,7 @@ fn main() {
             intent: None,
             drag_rect: None,
             drag_preview: None,
+            drag_offset: None,
         });
         build_monitors(st);
         SCAN_LIST.with(|s| s.borrow_mut().clear());
