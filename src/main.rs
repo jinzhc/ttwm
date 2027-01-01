@@ -159,6 +159,16 @@ fn t_tip() -> &'static str {
     ui_str("轻量平铺窗口管理器", "tiny tiling WM")
 }
 
+/// --ui-lang QA 参数解析：Some(true)=强制中文，Some(false)=强制英文，
+/// None=无效/缺失（回落系统检测）
+fn parse_ui_lang_override(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("zh") => Some(true),
+        Some("en") => Some(false),
+        _ => None,
+    }
+}
+
 type H = isize; // 窗口句柄（裸值）
 
 /// isize 裸句柄 -> windows-rs HWND（HWND 字段是 *mut c_void）
@@ -1424,9 +1434,27 @@ fn main() {
     // UI 语言检测（跟随系统，无选择器）+ 版本戳日志（用户上报问题即知版本/提交/语言）
     let lang = unsafe { GetUserDefaultLangID() };
     UI_ZH.store(langid_is_zh_hans(lang), Ordering::Release);
+    // QA 语言覆盖（仅开发/QA，非用户选项——与"无语言选择器"契约一致）：
+    // --ui-lang en|zh 强制界面语言，单机器做双语视觉验收。单实例守卫仍
+    // 生效：要看强制语言的 UI，须先退出当前实例再带旗标启动。
+    let mut qa_forced = false;
+    if let Some(pos) = args.iter().position(|a| a == "--ui-lang") {
+        match parse_ui_lang_override(args.get(pos + 1).map(|s| s.as_str())) {
+            Some(forced) => {
+                UI_ZH.store(forced, Ordering::Release);
+                qa_forced = true;
+            }
+            None => tlog!("[ttwm] --ui-lang expects en|zh; using system detection"),
+        }
+    }
     tlog!(
-        "[ttwm] starting ttwm v{TTWM_VERSION} (commit {TTWM_COMMIT}) ui={}",
-        if UI_ZH.load(Ordering::Relaxed) { "zh-Hans" } else { "en" }
+        "[ttwm] starting ttwm v{TTWM_VERSION} (commit {TTWM_COMMIT}) ui={}{}",
+        if UI_ZH.load(Ordering::Relaxed) { "zh-Hans" } else { "en" },
+        if qa_forced {
+            " (QA override: quit and run without --ui-lang to restore)"
+        } else {
+            ""
+        }
     );
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1604,6 +1632,14 @@ mod tests {
         assert_eq!(t_exit(), "Exit");
         assert_eq!(t_auto(), "Start at login");
         assert_eq!(t_tip(), "tiny tiling WM");
+    }
+
+    #[test]
+    fn ui_lang_override_parse() {
+        assert_eq!(parse_ui_lang_override(Some("zh")), Some(true));
+        assert_eq!(parse_ui_lang_override(Some("en")), Some(false));
+        assert_eq!(parse_ui_lang_override(Some("fr")), None);
+        assert_eq!(parse_ui_lang_override(None), None);
     }
 
     #[test]
