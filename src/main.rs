@@ -109,7 +109,7 @@ macro_rules! tlog {
     ($($arg:tt)*) => { log_write(format!($($arg)*)) };
 }
 
-// 原始 FFI：仅这两函数，避开 windows-rs 的 feature/类型摩擦。
+// 原始 FFI：仅这几函数，避开 windows-rs 的 feature/类型摩擦。
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetAsyncKeyState(vk: i32) -> i16;
@@ -117,6 +117,32 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetTickCount64() -> u64;
+    fn GetUserDefaultLangID() -> u16;
+}
+
+// ---------------------------------------------------------------- 版本戳 + UI 语言
+// 版本戳（编译期注入）：CARGO_PKG_VERSION + build.rs 的 git 短哈希。
+// tooltip/菜单头/启动日志三处呈现——用户上报问题即知版本与提交（2027-01-01）。
+const TTWM_VERSION: &str = env!("CARGO_PKG_VERSION");
+const TTWM_COMMIT: &str = env!("TTWM_COMMIT");
+
+/// 简体中文判定：仅 zh-Hans（0x0804 国服 / 0x0C04 新加坡）→ 中文界面；
+/// 其余一律英文（含 zh-Hant 繁体）。用户定（2027-01-01）：只支持
+/// 英语/简体中文，界面跟随系统语言设置，不提供语言选择器。
+fn langid_is_zh_hans(lang: u16) -> bool {
+    matches!(lang, 0x0804 | 0x0C04)
+}
+
+/// 启动时检测一次系统语言（GetUserDefaultLangID → LANGID）后定格
+static UI_ZH: AtomicBool = AtomicBool::new(false);
+
+/// UI 字符串二选一（zh-Hans / 其余语言）
+fn ui_str(zh: &'static str, en: &'static str) -> &'static str {
+    if UI_ZH.load(Ordering::Relaxed) {
+        zh
+    } else {
+        en
+    }
 }
 
 type H = isize; // 窗口句柄（裸值）
@@ -643,7 +669,7 @@ unsafe fn handle_event(st: &mut State, ev: u32, h: H, dirty: &mut Vec<usize>) {
         EVENT_SYSTEM_MOVESIZEEND => {
             st.drag_preview = None; // 先退预览，再判落点
             st.drag_offset = None;
-            KillTimer(Some(hw(MAIN_HWND.load(Ordering::Acquire))), 2);
+            let _ = KillTimer(Some(hw(MAIN_HWND.load(Ordering::Acquire))), 2);
             if let Some(&mi) = st.managed.get(&h) {
                 handle_drag_end(st, h, mi, dirty);
             } else {
@@ -1002,7 +1028,10 @@ unsafe fn add_tray_icon(mhwnd: HWND) {
         hIcon: make_tray_icon(),
         ..Default::default()
     };
-    let tip = widen("ttwm · tiny tiling WM");
+    let tip = widen(&format!(
+        "ttwm v{TTWM_VERSION} ({TTWM_COMMIT}) · {}",
+        ui_str("轻量平铺窗口管理器", "tiny tiling WM")
+    ));
     for (i, &c) in tip.iter().enumerate().take(nid.szTip.len()) {
         nid.szTip[i] = c;
     }
@@ -1035,9 +1064,13 @@ unsafe fn remove_tray_icon() {
 
 unsafe fn show_tray_menu(hwnd: HWND, x: i32, y: i32) {
     let Ok(menu) = CreatePopupMenu() else { return };
-    let t_log = widen("打开日志");
-    let t_exit = widen("退出");
-    let t_auto = widen("开机自启");
+    // 版本头（置灰不可点）：用户上报问题 → 菜单截图即定位版本+提交
+    let t_ver = widen(&format!("ttwm v{TTWM_VERSION} ({TTWM_COMMIT})"));
+    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(t_ver.as_ptr()));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let t_log = widen(ui_str("打开日志", "Open log"));
+    let t_exit = widen(ui_str("退出", "Exit"));
+    let t_auto = widen(ui_str("开机自启", "Start at login"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_LOG as usize, PCWSTR(t_log.as_ptr()));
     let on = unsafe { autostart_is_on() };
     let auto_flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -1187,7 +1220,7 @@ unsafe extern "system" fn wnd_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             let mut active = false;
             with_state(|st| active = st.drag_preview.is_some());
             if !active {
-                KillTimer(Some(hwnd), 2);
+                let _ = KillTimer(Some(hwnd), 2);
             }
             LRESULT(0)
         }
@@ -1315,7 +1348,13 @@ fn main() {
         }
         return;
     }
-    tlog!("[ttwm] starting...");
+    // UI 语言检测（跟随系统，无选择器）+ 版本戳日志（用户上报问题即知版本/提交/语言）
+    let lang = unsafe { GetUserDefaultLangID() };
+    UI_ZH.store(langid_is_zh_hans(lang), Ordering::Release);
+    tlog!(
+        "[ttwm] starting ttwm v{TTWM_VERSION} (commit {TTWM_COMMIT}) ui={}",
+        if UI_ZH.load(Ordering::Relaxed) { "zh-Hans" } else { "en" }
+    );
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -1469,4 +1508,22 @@ fn main() {
     }
     unsafe { remove_tray_icon() };
     tlog!("[ttwm] bye.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zh_hans_detection() {
+        // 简体：国服 / 新加坡 → 中文界面
+        assert!(langid_is_zh_hans(0x0804));
+        assert!(langid_is_zh_hans(0x0C04));
+        // 英语（美/英）→ 英文界面
+        assert!(!langid_is_zh_hans(0x0409));
+        assert!(!langid_is_zh_hans(0x0809));
+        // 繁体（台/港）→ 英文（规格：只支持英语/简体中文）
+        assert!(!langid_is_zh_hans(0x0404));
+        assert!(!langid_is_zh_hans(0x1004));
+    }
 }
