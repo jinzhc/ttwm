@@ -18,6 +18,10 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 $exe = Join-Path $repo 'target\release\ttwm.exe'
 Copy-Item $exe (Join-Path $dist 'ttwm.exe') -Force
 Copy-Item (Join-Path $repo 'README.md') (Join-Path $dist 'README.md') -Force
+# 中文手册随包（存在才收，兼容无 README.zh.md 的仓库）
+if (Test-Path (Join-Path $repo 'README.zh.md')) {
+  Copy-Item (Join-Path $repo 'README.zh.md') (Join-Path $dist 'README.zh.md') -Force
+}
 # CONFIG.EXAMPLE 由 ttwm 自身生成；windows-subsystem exe 用 `&` 调用不等待
 # （GUI 进程立即返回→竞态），必须 Start-Process -Wait
 $cfgOut = Join-Path $dist 'CONFIG.EXAMPLE.TOML'
@@ -29,7 +33,9 @@ Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Value "$hash  ttwm.exe" -E
 
 $zip = Join-Path $dist "ttwm-v$Version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive -Path (Join-Path $dist 'ttwm.exe'), (Join-Path $dist 'README.md'), (Join-Path $dist 'CONFIG.EXAMPLE.TOML'), (Join-Path $dist 'SHA256SUMS.txt') -DestinationPath $zip
+$files = @((Join-Path $dist 'ttwm.exe'), (Join-Path $dist 'README.md'), (Join-Path $dist 'CONFIG.EXAMPLE.TOML'), (Join-Path $dist 'SHA256SUMS.txt'))
+if (Test-Path (Join-Path $dist 'README.zh.md')) { $files += Join-Path $dist 'README.zh.md' }
+Compress-Archive -Path $files -DestinationPath $zip
 
 Get-ChildItem $dist | ForEach-Object { "{0,-24} {1,8:N1} KB" -f $_.Name, ($_.Length / 1KB) }
 "package: $zip"
